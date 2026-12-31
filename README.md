@@ -21,6 +21,13 @@ On compatible Win32 apps, it can even draw multi-stroke sketches in a background
 
 ## What it can do
 
+Version 0.5.0 adds four tools to the existing interface. See [design notes](DESIGN.md) for limits and coordinate rules.
+
+- **Inspect small targets.** Use a low-resolution scout image, then zoom one region at native resolution. Optional grounding gives candidate centers from accessibility information and local OCR.
+- **Work in short batches.** Send up to 16 steps with optional checks. AGY refreshes after each action and returns step results and one final observation. A failed check stops the sequence. Earlier actions stay applied.
+- **Use timed input.** Perform smooth wheel motion, hold a key or run a timed sequence of chords. Explicit foreground system mode supports touch taps, swipes, two-contact gestures and pressure input.
+- **Find shell surfaces.** Discover the visible taskbar, tray, desktop and open Start windows without mouse input. Inspect the returned window before acting.
+
 - **Read apps cheaply:** starts with a compact Windows UI Automation tree and only sends diffs (`updated` / `removed`) on subsequent actions. Screenshots are skipped unless you need pixels or the app has no usable accessibility controls.
 - **Capture one window at a time:** uses Windows Graphics Capture so covered windows still render cleanly, caches unchanged frames via SHA-256 (`unchanged_from`), and optionally runs local Windows OCR without re-running it on identical frames.
 - **Independent pointer by default:** sends Win32 mouse messages directly to compatible client areas (clicks, double/triple clicks, drags, scrolls, holds, and multi-stroke `draw` batches) with a click-through arrow overlay so you can see where it's acting while keeping your real mouse free.
@@ -62,19 +69,39 @@ Once enabled, just ask Antigravity naturally:
 1. `list_windows(query="...", compact=true)` picks one exact window handle (`hwnd`). Use `list_apps` + `launch_app` if it isn't running yet.
 2. `get_window_state(hwnd=...)` returns a single-use `state_id`, a compact control tree, focused/selected context, and optionally a window image (plus `ocr=true` if requested). Pass `activate=true` when you need keyboard, semantic UIA, or shared mouse input.
 3. `window_action(state_id=..., ...)` executes one action, waits briefly for the UI to settle, and returns the next state and observed changes.
-4. Keep checking the actual value, text, or image rather than assuming a click did what you meant.
+4. Check the actual value, text or image. Use `verify_window` to poll without repeating input.
+
+### Example workflows
+
+For a dense interface, call get_window_state with view="scout", grounding=true and ocr=true. Choose the actual rectangle in that picture. Pass its state_id, screenshot_id and region=[left,top,width,height] to zoom. Use the new IDs and coordinates in the cropped image. Re-observe the window for a full view.
+
+For a known checkbox with an observed ID e8, a batch can check a toggle before a second step. Substitute IDs from the live observation.
+
+~~~json
+{
+  "state_id": "<current>",
+  "steps": [
+    {"action":"toggle","element_id":"e8","expect":{"element_id":"e8","value_contains":"toggle=1"}},
+    {"action":"verify","expect":{"text":"Enabled"}}
+  ]
+}
+~~~
+
+For ink, ask AGY to draw several strokes in one action on a blank canvas and verify the result. For touch, start with pointer_mode="system", activate=true and include_screenshot=true. A two-finger spread uses action="touch" and contacts like [[[200,180],[150,180]],[[320,180],[370,180]]]. Choose points from the real observed surface. Only use shared input where authorized.
 
 ## Tools
 
 | Group | Tools |
 | --- | --- |
 | Discovery & windows | `desktop_status`, `list_apps`, `list_windows`, `launch_app`, `focus_window`, `manage_window` |
-| Guarded workflow (recommended) | `get_window_state`, `window_action` |
+| Guarded workflow (recommended) | `get_window_state`, `zoom`, `window_action`, `window_batch`, `verify_window`, `session_info` |
 | Detailed inspection | `screenshot`, `ui_tree`, `find_ui_elements`, `wait_for` |
 | Direct / legacy controls | `element_action`, `mouse_action`, `keyboard_type`, `keyboard_hotkey`, `clipboard`, `run_actions` |
 | Overlay & safety | `highlight`, `control_state` |
 
 See [`skills/computer-use/SKILL.md`](skills/computer-use/SKILL.md) for exact field details and [`rules/AGENTS.md`](rules/AGENTS.md) for the always-on operating rules.
+
+Use the guarded workflow for new integrations. The lower-level input and run_actions tools are retained for compatibility. They share the desktop cursor or foreground keyboard. session_info retains only a goal category, eight recent handle/PID pairs and the current live state reference. The separate current observation includes accessibility data, OCR and a reduced preview. Clear both with session_info(clear=true).
 
 ## Stopping, privacy, and limits
 
@@ -95,6 +122,10 @@ From `server/` on an unlocked Windows desktop (after running `.\install.ps1`), r
 .\.venv\Scripts\python.exe -B .\tests\verify_interrupt.py
 .\.venv\Scripts\python.exe -B .\tests\verify_ink.py
 .\.venv\Scripts\python.exe -B .\tests\verify_recovery.py
+.\.venv\Scripts\python.exe -B .\tests\verify_zoom.py
+.\.venv\Scripts\python.exe -B .\tests\verify_batch.py
+.\.venv\Scripts\python.exe -B .\tests\verify_timing.py
+.\.venv\Scripts\python.exe -B .\tests\verify_touch.py
 ```
 
 ## Layout

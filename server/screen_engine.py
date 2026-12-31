@@ -66,6 +66,58 @@ class ScreenEngine:
         return (tf["origin_x"] + axis(x, tf["src_width"], tf["img_width"]),
                 tf["origin_y"] + axis(y, tf["src_height"], tf["img_height"]))
 
+    @staticmethod
+    def crop_box(tf, region):
+        """Half-open image edges map outwards to a native screen rectangle."""
+        if len(region) != 4:
+            raise ValueError("Use region=[left,top,width,height] in image pixels.")
+        x,y,w,h = region
+        iw,ih = tf["img_width"],tf["img_height"]
+        sw,sh = tf["src_width"],tf["src_height"]
+        if min(x,y) < 0 or min(w,h) < 1 or x+w > iw or y+h > ih:
+            raise ValueError("Region outside the observed image.")
+        l,t = x*sw//iw, y*sh//ih
+        r,b = math.ceil((x+w)*sw/iw), math.ceil((y+h)*sh/ih)
+        if (r-l)*(b-t) > 12_000_000:
+            raise ValueError("Choose a smaller zoom region (12 megapixel maximum).")
+        return tf["origin_x"]+l,tf["origin_y"]+t,r-l,b-t
+
+    @staticmethod
+    def native_crop(img, box, region):
+        if not region:
+            return img, box
+        x,y,w,h = region
+        l,t = x-box["left"],y-box["top"]
+        if min(l,t) < 0 or l+w > img.width or t+h > img.height:
+            raise ValueError("Zoom area no longer fits the frame. Observe again.")
+        return img.crop((l,t,l+w,t+h)),dict(left=x, top=y, width=w, height=h)
+
+    @staticmethod
+    def image_point(tf, x, y):
+        dx,dy = x-tf["origin_x"],y-tf["origin_y"]
+        if 0 <= dx < tf["src_width"] and 0 <= dy < tf["src_height"]:
+            return (int(dx*tf["img_width"]/tf["src_width"]), int(dy*tf["img_height"]/tf["src_height"]))
+        return None
+
+    def zoom(self, screenshot_id, region, grid, show_cursor):
+        tf = self.last_transform()
+        if not tf or screenshot_id != tf["id"]:
+            raise ValueError("Stale screenshot_id. Capture again.")
+        crop = self.crop_box(tf, region)
+        if tf["hwnd"]:
+            from win_core import resolve_window
+            from window_capture import capture_window
+            win = resolve_window(hwnd=tf["hwnd"])
+            if win["pid"] != tf["pid"] or win["bounds"] != tf["bounds"]:
+                raise ValueError("Window changed. Observe again.")
+            img,box,_ = capture_window(win)
+            img,box = self.native_crop(img,box,crop)
+            return self.encode(img,*crop[:2],max_dim=0,grid=grid,show_cursor=show_cursor,window=win)
+        if tf.get("displays") != [m["bounds"] for m in list_monitors()]:
+            raise ValueError("Display layout changed. Capture again.")
+        return self.capture(region=dict(zip(("left","top","width","height"),crop)),
+                            max_dim=0, grid=grid, show_cursor=show_cursor)
+
     def capture(
         self,
         region: dict[str, int] | None = None,
@@ -189,6 +241,8 @@ class ScreenEngine:
             "cursor_screen": [cursor_x, cursor_y],
             "save_path": saved,
         }
+        if not window:
+            transform["displays"] = [m["bounds"] for m in list_monitors()]
         if remember:
             with self._lock:
                 self._last_transform = transform

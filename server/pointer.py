@@ -87,6 +87,17 @@ class Gesture:
             raise ValueError("Modifiers must be unique Ctrl, Shift or Alt keys.")
         return cls(kind, button, count, tuple(vks), wheel, duration_ms)
 
+    def wheel_frames(self, check):
+        # Difference cumulative rounded positions, so both signed totals stay exact.
+        count = min(120, max(1, math.ceil(self.duration_ms/16)), max(map(abs,self.wheel)))
+        start = time.monotonic()
+        previous = (0,0)
+        for i in range(1,count+1):
+            _wait(start + self.duration_ms*i/(1000*count) - time.monotonic(), check)
+            current = tuple(round(d*i/count) for d in self.wheel)
+            yield tuple(a-b for a,b in zip(current, previous))
+            previous = current
+
     def perform(self, points, guard):
         """guard(point) validates the current target and its hit-test at physical pixels."""
         for point in points:
@@ -109,7 +120,8 @@ class Gesture:
                 return
             if self.kind == "scroll":
                 _wait(.008, at_start)
-                win.scroll_units(*self.wheel, abort_check=at_start)
+                for pair in self.wheel_frames(at_start):
+                    win.scroll_units(*pair, abort_check=at_start)
                 return
             _wait(.008, at_start)
             if self.kind in ("drag", "draw"):

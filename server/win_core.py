@@ -499,6 +499,13 @@ def get_process_info(pid: int) -> tuple[str | None, bool | None]:
         kernel32.CloseHandle(handle)
 
 
+def check_integrity(info):
+    if info["elevated"] is None:
+        raise PermissionError("Cannot establish target elevation. Manual control required.")
+    if info["elevated"] and not is_self_elevated():
+        raise PermissionError("Cannot control an elevated target from this server.")
+
+
 def get_virtual_screen() -> dict[str, int]:
     left = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
     top = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
@@ -742,7 +749,7 @@ def _release_keys(pressed: list[int]) -> None:
         raise RuntimeError("Could not confirm key release. Verify keyboard state.") from failure
 
 
-def press_hotkey(keys: list[str], on_self_esc: Any = None, abort_check: Any = None) -> None:
+def press_hotkey(keys: list[str], on_self_esc: Any = None, abort_check: Any = None, hold_ms: int = 20) -> None:
     if not isinstance(keys, list) or not 1 <= len(keys) <= 10:
         raise ValueError("keys must be a list of 1 to 10 key names.")
     vks = [resolve_vk(k) for k in keys]
@@ -756,7 +763,11 @@ def press_hotkey(keys: list[str], on_self_esc: Any = None, abort_check: Any = No
             _key_event(vk, True, abort_check)
             pressed.append(vk)
             time.sleep(0.015)
-        time.sleep(0.02)
+        end = time.monotonic()+hold_ms/1000
+        while (remaining := end-time.monotonic()) > 0:
+            if hold_ms > 20 and abort_check:
+                abort_check()
+            time.sleep(min(.016, remaining))
     finally:
         _release_keys(pressed)
 
@@ -1002,7 +1013,7 @@ def describe_window(hwnd: int) -> dict[str, Any]:
     }
 
 
-def list_windows(include_minimized: bool = False, include_untitled: bool = False, include_cloaked: bool = False) -> list[dict[str, Any]]:
+def list_windows(include_minimized: bool = False, include_untitled: bool = False, include_cloaked: bool = False, *, include_tools=False) -> list[dict[str, Any]]:
     windows: list[dict[str, Any]] = []
 
     def _cb(hwnd: int, _lparam: int) -> bool:
@@ -1012,7 +1023,7 @@ def list_windows(include_minimized: bool = False, include_untitled: bool = False
             return True
         ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
         owner = user32.GetWindow(hwnd, GW_OWNER)
-        if (ex_style & WS_EX_TOOLWINDOW) and not owner:
+        if not include_tools and (ex_style & WS_EX_TOOLWINDOW) and not owner:
             return True
         info = describe_window(hwnd)
         if not include_untitled and not info["title"].strip():
@@ -1026,6 +1037,30 @@ def list_windows(include_minimized: bool = False, include_untitled: bool = False
 
     user32.EnumWindows(WNDENUMPROC(_cb), 0)
     return windows
+
+
+def shell_windows():
+    """Return only visible shell surfaces. Tray coordinates belong to the taskbar root."""
+    import win32gui as gui
+    result = []
+    for win in list_windows(include_untitled=True,include_tools=True):
+        cls = win["class_name"]
+        process = (win["process"] or "").lower()
+        role = None
+        if process == "explorer.exe":
+            if cls in ("Shell_TrayWnd","Shell_SecondaryTrayWnd"):
+                role = "taskbar"
+            elif cls in ("Progman","WorkerW") and gui.FindWindowEx(win["hwnd"],0,"SHELLDLL_DefView",None):
+                role = "desktop"
+        elif process == "startmenuexperiencehost.exe":
+            role = "start"
+        if role:
+            result.append(dict(win, shell_role=role))
+            if role == "taskbar":
+                tray = gui.FindWindowEx(win["hwnd"],0,"TrayNotifyWnd",None)
+                if tray and gui.IsWindowVisible(tray):
+                    result.append(dict(win, shell_role="tray", region=get_window_bounds(tray)))
+    return result
 
 
 def resolve_window(hwnd: int | None = None, title_contains: str | None = None, process_contains: str | None = None) -> dict[str, Any]:

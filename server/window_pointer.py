@@ -120,10 +120,11 @@ class WindowPointer:
         send(wc.WM_MOUSEMOVE, mask, last_client)
         self._show(last, kind)
         if kind == "scroll":
-            for msg, delta in zip((0x20E, wc.WM_MOUSEWHEEL), gesture.wheel):
-                if delta:
-                    check()
-                    send(msg, mask | ((delta & 65535) << 16), _packed(last))
+            for pair in gesture.wheel_frames(check):
+                for msg, delta in zip((0x20E, wc.WM_MOUSEWHEEL), pair):
+                    if delta:
+                        check()
+                        send(msg, mask | ((delta & 65535) << 16), _packed(last))
         elif kind == "move":
             _wait(gesture.duration_ms / 1000, check)
         else:

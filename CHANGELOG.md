@@ -2,6 +2,14 @@
 
 All notable changes to this plugin are documented here.
 
+## 0.5.0
+
+- Added native zoom from a window, desktop or monitor image, scout and focus views, optional target centers and normalized input. A guarded crop stays local to the original window even when covered.
+- Added window_batch with up to 16 ordered steps, paired down/up gestures, per-step expectations, early stop and compact final state. Added verify_window for polling without repeating input.
+- Added smooth wheel timing, hold_key and key_sequence. Added explicit system-mode touch for one or two contacts including a pressure field.
+- Added session_info with bounded, clearable metadata and shell discovery through list_windows. Strengthened elevation and keyboard focus checks in legacy paths.
+- Updated the skill, rules, design notes and Windows integration tests. Pydantic is now an explicit dependency at its existing locked version.
+
 ## 0.4.0
 
 - Added `pointer_mode="independent"` as the default for `get_window_state` / `window_action`, delivering Win32 mouse messages directly to compatible client areas without moving the real cursor.

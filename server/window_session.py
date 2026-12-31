@@ -11,7 +11,7 @@ from typing import Any
 from PIL import Image, ImageChops, ImageStat
 import win_core
 from window_capture import capture_window
-from pointer import Gesture, ACTIONS
+from pointer import Gesture, ACTIONS, _wait
 from window_pointer import WindowPointer, check_window
 
 
@@ -29,6 +29,7 @@ class Observation:
     lines: dict
     frame_key: tuple | None
     ocr: dict | None
+    ocr_key: tuple | None
 
 
 def signature(items: dict) -> tuple:
@@ -95,11 +96,64 @@ class WindowSession:
         self.overlay = overlay
         self.last: Observation | None = None
         self.local_pointer = None
+        self.recent = []
+        self.goal = None
+
+    def forget(self):
+        self.discard()
+        self.local_pointer = None
+        self.goal = None
+        self.recent.clear()
+        self.screen.invalidate()
+
+    def info(self):
+        if self.safety.status()["aborted"]:
+            self.forget()
+        obs = self.last
+        if obs and time.monotonic()-obs.issued > 120:
+            self.discard()
+            obs = None
+        return {"state_id": obs.token if obs else None, "goal": self.goal,
+                "recent": [{"hwnd":h,"pid":p} for h,p in self.recent]}
+
 
     def discard(self):
         self.last = None
 
+    def require(self, state_id):
+        self.safety.check()
+        obs = self.last
+        if not obs or obs.token != state_id or time.monotonic() - obs.issued > 120:
+            raise ValueError("Stale or expired state_id. Call get_window_state again.")
+        return obs
+
+    def zoom(self, state_id, screenshot_id, region, grid=False, show_cursor=False):
+        obs = self.require(state_id)
+        if not obs.transform or obs.transform["id"] != screenshot_id:
+            raise ValueError("Stale screenshot_id. Observe again.")
+        if not _same_window(win_core.resolve_window(hwnd=obs.window["hwnd"]), obs.window):
+            raise ValueError("Window changed. Observe again.")
+        area = self.screen.crop_box(obs.transform, region)
+        options = dict(obs.options, area=area, grid=grid, show_cursor=show_cursor, include_screenshot=True)
+        return self.observe(obs.window["hwnd"], **options)
+
+    def _targets(self, elements, tf, ocr):
+        targets = []
+        for m in elements.values():
+            r = m.get("rect")
+            if not r or m["is_password"] or not m["enabled"] or m["type"] in ("Window","TitleBar","Pane"):
+                continue
+            point = self.screen.image_point(tf,r["cx"],r["cy"])
+            if point:
+                targets.append(dict(source="uia",element_id=m["id"],role=m["type"],x=point[0],y=point[1],
+                                    confidence="high" if m.get("patterns") else "medium"))
+        targets.sort(key=lambda t: t["confidence"] != "high")
+        for row in (ocr or {}).get("lines", [])[:16]:
+            targets.append(dict(source="ocr",confidence="low",x=row["x"],y=row["y"],text=row["text"][:64]))
+        return targets[:40]
+
     def observe(self, hwnd: int, previous: Observation | None = None, **options):
+        self.safety.check()
         cached = previous or self.last
         self.discard()
         self.screen.invalidate()
@@ -122,7 +176,7 @@ class WindowSession:
         else:
             self.local_pointer = None
         lines = {}
-        ocr = None
+        ocr = ocr_key = None
         image = preview = tf = frame_key = None
         document_info = ()
         elements, focus = {}, ()
@@ -157,7 +211,7 @@ class WindowSession:
                     raise
                 elements, lines, focus = {}, {}, ()
                 data["accessibility_error"] = str(exc)
-        need_image = options["include_screenshot"]
+        need_image = options.get("grounding") or options["include_screenshot"]
         if need_image is None:
             need_image = options["ocr"] or not any(
                 m["type"] not in ("Window", "TitleBar", "Pane") and
@@ -167,14 +221,18 @@ class WindowSession:
             try:
                 prior = None
                 if (options["ocr"] and cached and cached.ocr and "error" not in cached.ocr
-                        and cached.frame_key and _same_window(win, cached.window)):
-                    prior = cached.frame_key[2:]
+                        and cached.ocr_key and _same_window(win, cached.window)):
+                    prior = cached.ocr_key
                 img, box, ocr = capture_window(win, options["ocr"], prior)
-                digest = img.info.get("digest") or hashlib.sha256(img.tobytes()).digest()
-                frame_key = (box["left"], box["top"], img.size, digest)
-                if prior == frame_key[2:]:
+                ocr_key = (img.size, img.info["digest"]) if options["ocr"] else None
+                if prior and prior == ocr_key:
                     ocr = cached.ocr
                     data["ocr_reused"] = True
+                origin = box["left"],box["top"]
+                img,box = self.screen.native_crop(img,box,options.get("area"))
+                digest = ocr_key[1] if ocr_key and not options.get("area") else hashlib.sha256(img.tobytes()).digest()
+                marker = win_core.get_cursor_pos() if options.get("show_cursor") else None
+                frame_key = (box["left"],box["top"],img.size,digest,marker)
                 if previous and previous.transform and previous.frame_key == frame_key and options["compact_images"]:
                     prev = previous.transform
                     preview = previous.preview
@@ -183,16 +241,23 @@ class WindowSession:
                 else:
                     preview = _preview(img)
                     raw, fmt, tf = self.screen.encode(img, box["left"], box["top"],
-                            max_dim=min(2560, max(320, options["max_dim"])), window=win, remember=False)
+                            max_dim=0 if options.get("area") else min(4096, max(320, options["max_dim"])),
+                            grid=options.get("grid",False),show_cursor=options.get("show_cursor",False),
+                            window=win, remember=False)
                     image = (raw, fmt)
                 data["screenshot"] = tf
-                if ocr is not None and image:
-                    # Store native coordinates in the cache. Reproject for each requested resolution.
-                    projected = [dict(line) for line in ocr.get("lines", [])]
-                    for line in projected:
-                        for axis, size in (("x", "width"), ("y", "height")):
-                            line[axis] = int(line[axis] * tf["img_" + size] / tf["src_" + size])
-                    data["ocr"] = dict(ocr, lines=projected)
+                projected = None
+                if ocr is not None:
+                    rows = []
+                    for line in ocr.get("lines", []):
+                        p = self.screen.image_point(tf, origin[0]+line["x"], origin[1]+line["y"])
+                        if p:
+                            rows.append(dict(line, x=p[0], y=p[1]))
+                    projected = dict(ocr, lines=rows)
+                    if image:
+                        data["ocr"] = projected
+                if options.get("grounding") and image:
+                    data["targets"] = self._targets(elements, tf, projected)
             except Exception as exc:
                 if not data.get("accessibility"):
                     raise
@@ -200,8 +265,11 @@ class WindowSession:
         current = win_core.resolve_window(hwnd=hwnd)
         if not _same_window(current, win) or current["is_foreground"] != win["is_foreground"]:
             raise RuntimeError("Window changed during observation. Observe again.")
+        self.safety.check()
+        identity = (win["hwnd"],win["pid"])
+        self.recent = [identity] + [i for i in self.recent if i != identity][:7]
         self.last = Observation(secrets.token_urlsafe(12), time.monotonic(), win, options,
-                                elements, focus, tf, preview, (signature(elements), document_info), lines, frame_key, ocr)
+                                elements, focus, tf, preview, (signature(elements), document_info), lines, frame_key, ocr, ocr_key)
         data.update(state_id=self.last.token, expires_in_s=120,
                     elapsed_ms=round((time.monotonic()-started)*1000))
         return data, image
@@ -223,6 +291,7 @@ class WindowSession:
         earlier = None
         for attempt in range(2):
             img, box, _ = capture_window(obs.window)
+            img,box = self.screen.native_crop(img, box, obs.options.get("area"))
             if (box["left"], box["top"], *img.size) != (
                     tf["origin_x"], tf["origin_y"], tf["src_width"], tf["src_height"]):
                 raise ValueError("Window frame changed. Observe again.")
@@ -323,11 +392,9 @@ class WindowSession:
 
     def act(self, *, state_id, action, element_id, screenshot_id, x, y, x2, y2, button, dx, dy,
             duration_ms, text, keys, settle_ms, modifiers, click_count, scroll_x, scroll_y, path,
-            strokes=None, pointer_mode=None, compact_images=None):
-        self.safety.check()
-        obs = self.last
-        if not obs or state_id != obs.token or time.monotonic() - obs.issued > 120:
-            raise ValueError("Stale or expired state_id. Call get_window_state again.")
+            strokes=None, pointer_mode=None, compact_images=None, coord_space="image",
+            sequence=None, interval_ms=40, contacts=None, pressure=None):
+        obs = self.require(state_id)
         self.discard()  # A failed attempt can also change focus or UI.
         win = obs.window
         action = action.strip().lower()
@@ -335,6 +402,14 @@ class WindowSession:
             if pointer_mode not in ("independent", "system") or action not in ACTIONS:
                 raise ValueError("Choose independent or system mode for a pointer action.")
             obs.options["pointer_mode"] = pointer_mode
+        if action == "touch":
+            if obs.options["pointer_mode"] != "system":
+                raise ValueError("Touch needs pointer_mode=system in the observed foreground window.")
+            if (not contacts or len(contacts)>2 or any(not 1 <= len(line) <= 128
+                    or any(len(p)!=2 for p in line) for line in contacts)):
+                raise ValueError("Use one or two touch paths with 1–128 image points each.")
+        elif contacts is not None or pressure is not None:
+            raise ValueError("Contacts and pressure require a touch action.")
         if compact_images is not None:
             obs.options["compact_images"] = compact_images
         if (strokes is not None) != (action == "draw"):
@@ -342,16 +417,34 @@ class WindowSession:
         independent = action in ACTIONS and obs.options["pointer_mode"] == "independent"
         if not independent and not win["is_foreground"]:
             raise ValueError("Target was in background. Call focus_window then get_window_state.")
-        if win["elevated"] and not win_core.is_self_elevated():
-            raise PermissionError("Cannot control an elevated window from this server.")
+        win_core.check_integrity(win)
         if not _same_window(win_core.resolve_window(hwnd=win["hwnd"]), win):
             raise ValueError("Target changed since observation. Observe again.")
         self._check(obs, independent)
+        if coord_space == "normalized":
+            tf = obs.transform
+            if not tf or not screenshot_id:
+                raise ValueError("Normalized coordinates require an observed image.")
+            def scale(v, axis):
+                if v is None:
+                    return None
+                if not 0 <= v <= 1:
+                    raise ValueError("Normalized coordinates must be between 0 and 1.")
+                return v * (tf["img_"+axis]-1)
+            def pairs(line):
+                return [[scale(a,"width"),scale(b,"height")] for a,b in line]
+            x,x2 = scale(x,"width"),scale(x2,"width")
+            y,y2 = scale(y,"height"),scale(y2,"height")
+            path = pairs(path) if path else path
+            strokes = [pairs(line) for line in strokes] if strokes else strokes
+            contacts = [pairs(line) for line in contacts] if contacts else contacts
         pointing = any(v is not None for v in (screenshot_id, x, y, x2, y2, path))
         if (action in ("type", "set_value")) != (text is not None):
             raise ValueError("Only type and set_value require text.")
-        if (action == "hotkey") != (keys is not None):
-            raise ValueError("Only hotkey requires keys.")
+        if (action in ("hotkey", "hold_key")) != (keys is not None):
+            raise ValueError("Use keys with hotkey or hold_key.")
+        if (action == "key_sequence") != (sequence is not None):
+            raise ValueError("Only key_sequence takes sequence.")
         gesture = None
         if action in ACTIONS:
             gesture = Gesture.parse(action, button, click_count, modifiers, dx, dy, scroll_x, scroll_y, duration_ms)
@@ -375,7 +468,7 @@ class WindowSession:
             if rect and not gesture:
                 self.overlay.flash_rect(rect["left"], rect["top"], rect["width"], rect["height"],
                                         label=f"{action} #{eid}", duration_ms=340)
-        elif action in ("type", "hotkey") and not pointing:
+        elif action in ("type", "hotkey", "hold_key", "key_sequence") and not pointing:
             focused = next((m for m in obs.elements.values() if m.get("focused")), None)
             if not obs.focus or not focused or focused["is_password"]:
                 raise ValueError("First observe an unprotected focused control with include_text=true.")
@@ -396,10 +489,38 @@ class WindowSession:
                 count = win_core.type_unicode_text(text, abort_check=check_focus, chunk_size=24)
                 result = {"action": action, "chars": count}
             else:
-                if not keys or len(keys) > 6:
-                    raise ValueError("Use one key or a chord of up to six keys.")
-                win_core.press_hotkey(keys, on_self_esc=self.safety.mark_self_esc, abort_check=check_focus)
-                result = {"action": action}
+                chords = sequence if action == "key_sequence" else [keys]
+                if not 1 <= len(chords) <= 16 or not 0 <= interval_ms <= 500:
+                    raise ValueError("Use 1–16 chords with 0–500 ms between them.")
+                hold = (duration_ms if duration_ms is not None else 400) if action == "hold_key" else 20
+                if not 1 <= hold <= 5000:
+                    raise ValueError("Use hold_key duration_ms of 1–5000.")
+                for chord in chords:
+                    if not 1 <= len(chord) <= 6 or len({win_core.resolve_vk(k) for k in chord}) != len(chord):
+                        raise ValueError("Use up to six unique keys per chord.")
+                for i, chord in enumerate(chords):
+                    if i:
+                        _wait(interval_ms / 1000, lambda: self._check(obs))
+                    check_focus()
+                    win_core.press_hotkey(chord, on_self_esc=self.safety.mark_self_esc,
+                                          abort_check=check_focus, hold_ms=hold)
+                result = {"action":action,"chords":len(chords)}
+        elif action == "touch":
+            import touch
+            if not obs.transform or screenshot_id != obs.transform["id"] or any(
+                    v is not None for v in (x,y,x2,y2,path)):
+                raise ValueError("Use the current screenshot_id and contacts alone for touch.")
+            paths = [[self.screen.project(obs.transform,*p) for p in line] for line in contacts]
+            def guard(point):
+                self._check(obs)
+                win_core.check_target(win["hwnd"],win["pid"],point)
+            for line in paths:
+                for p in line:
+                    guard(p)
+            self._check_pixels(obs,paths)
+            default = 55 if len(paths[0])==1 else 250
+            result = touch.perform(paths,duration_ms if duration_ms is not None else default,
+                                   pressure if pressure is not None else 512,guard)
         elif gesture:
             result = self._pointer(obs, gesture, screenshot_id, x, y, x2, y2, path, strokes)
         else:

@@ -23,10 +23,12 @@ EVENTS = {wc.WM_MOUSEMOVE: "move", wc.WM_LBUTTONDOWN: "left+", wc.WM_LBUTTONUP: 
 
 
 class MousePad:
-    def __init__(self, verbose=False):
+    def __init__(self, verbose=False, restore_cursor=True):
+        self.restore_cursor = restore_cursor
         self.title = "AGY probe " + uuid.uuid4().hex[:8]
         self.verbose = verbose
         self.events = []
+        self.system_points = []
         self.ready = threading.Event()
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -46,7 +48,8 @@ class MousePad:
         self.stop.set()
         self.thread.join(2)
         if active:
-            win32api.SetCursorPos(self.cursor)
+            if self.restore_cursor:
+                win32api.SetCursorPos(self.cursor)
             if self.original and gui.IsWindow(self.original):
                 try:
                     gui.SetForegroundWindow(self.original)
@@ -62,6 +65,7 @@ class MousePad:
             t = round(time.perf_counter() * 1000, 2)
             entry = (t, EVENTS[msg], *pos, wp & 65535, ((wp >> 16) + 32768) % 65536 - 32768)
             self.events.append(entry)
+            self.system_points.append(win32api.GetCursorPos())
             if self.verbose:
                 print(*entry, "system_cursor", win32api.GetCursorPos(), flush=True)
             return 0

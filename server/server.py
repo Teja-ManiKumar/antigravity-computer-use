@@ -15,6 +15,7 @@ import win_core
 import catalog
 from window_capture import capture_window, close_capture
 from window_session import WindowSession
+from window_flow import WindowFlow
 from pointer import Gesture, ACTIONS
 from overlay import HighlightOverlay
 from safety import SafetyManager
@@ -132,24 +133,40 @@ def get_window_state(
     activate: bool = False,
     compact_images: bool = True,
     pointer_mode: Literal["independent", "system"] = "independent",
+    view: Literal["auto", "scout", "focus"] = "auto",
+    grounding: bool = False,
+    goal: Literal["inspect","edit","draw","navigate","test"] | None = None,
+    grid: bool = False,
+    show_cursor: bool = False,
 ) -> list[TextContent | ImageContent]:
-    """Preferred observation. Select a single hwnd from list_windows. Returns one-use state_id, focused/selected controls, #e IDs and/or a window-only image. OCR adds local text with image x,y. Default skips images for accessible apps. Set include_screenshot=true for pixels. Set activate=true to focus and read together. Identical frames reuse the previous image with a fresh ID unless compact_images=false. Default independent pointer works in compatible windows without moving your cursor. For shared mouse control use pointer_mode="system" and activate=true."""
+    """Observe one hwnd. Compact UIA first, optional window image with OCR. Scout caps at 800px, focus at 4096. grounding adds UIA/OCR target centers. Use current state_id plus element_id or screenshot_id. Unchanged images reuse pixels with fresh IDs. Independent pointer by default. Use activate=true for keyboard or system input."""
+    safety.check()
+    if view != "auto" or grid or grounding or show_cursor:
+        if include_screenshot is False:
+            raise ValueError("Visual options require a screenshot.")
+        include_screenshot = True
+    if view == "scout":
+        max_dim = min(800, max_dim)
+    elif view == "focus":
+        max_dim = 4096
     if include_screenshot is False and (not include_text or ocr):
         raise ValueError("Enable screenshots when using OCR or disabling text.")
     if activate:
         safety.check()
         session.discard()
         target = win_core.resolve_window(hwnd=hwnd)
-        if target["elevated"] and not win_core.is_self_elevated():
-            raise PermissionError("Target is elevated.")
+        win_core.check_integrity(target)
         if win_core.user32.GetAncestor(hwnd, 2) != hwnd:
             raise ValueError("Select a top-level window.")
         if not target["is_foreground"] or target["is_minimized"]:
             win_core.focus_window(hwnd)
             safety.log("focus_window", {"hwnd": hwnd})
+    if goal is not None:
+        session.goal = goal
     return _response(*session.observe(hwnd, include_text=include_text, include_screenshot=include_screenshot,
                          ocr=ocr, max_depth=max_depth, max_elements=max_elements, max_dim=max_dim,
-                         compact_images=compact_images, pointer_mode=pointer_mode))
+                         compact_images=compact_images, pointer_mode=pointer_mode,
+                         grounding=grounding, grid=grid, show_cursor=show_cursor))
 
 
 @mcp.tool(structured_output=False)
@@ -168,6 +185,8 @@ def window_action(
     duration_ms: int | None = None,
     text: str | None = None,
     keys: list[str] | None = None,
+    sequence: list[list[str]] | None = None,
+    interval_ms: int = 40,
     settle_ms: int | None = None,
     modifiers: list[str] | None = None,
     click_count: int = 1,
@@ -175,15 +194,42 @@ def window_action(
     scroll_y: int = 0,
     path: list[list[float]] | None = None,
     strokes: list[list[list[float]]] | None = None,
+    contacts: list[list[list[float]]] | None = None,
+    pressure: int | None = None,
     pointer_mode: Literal["system", "independent"] | None = None,
     compact_images: bool | None = None,
+    coord_space: Literal["image", "normalized"] = "image",
 ) -> list[TextContent | ImageContent]:
-    """Act once with the latest state_id. Merge updated rows and drop removed IDs. Element: invoke, toggle, select, expand, collapse, set_value (+text), focus, scroll_into_view. Focused: type (+text), hotkey (+keys). Mouse via element_id or screenshot_id + image x,y: click (1–3, left/right/middle/x1/x2), double_click, right_click, middle_click, hover, move, hold, scroll. Drag uses image x,y to x2,y2 with optional intermediate path [[x,y]]. Draw using screenshot_id + strokes=[[[x,y],[x,y]],...] in one call. pointer_mode="independent" sends to compatible clients without moving the system cursor, "system" needs foreground. Ctrl/Shift flags in both, Alt only system. Mode and compact_images overrides persist. For a custom text surface explicitly pass its focused element_id with type. Scroll using dx right/dy up in notches OR scroll_x right/scroll_y down in raw units (120 per notch)."""
+    """Use latest state_id. Element actions: invoke, toggle, select, expand, collapse, set_value, focus, scroll_into_view. Focused: type, hotkey, hold_key(keys,duration_ms), key_sequence(sequence of chords,interval_ms). Click, double_click, right_click, middle_click, hover, move, hold, scroll by element_id or screenshot_id and x,y. Scroll dx right/dy up in notches or scroll_x right/scroll_y down in units, duration_ms smooths. Drag to x2,y2 via path. Draw with strokes=[[[x,y],[x,y]],...]. Touch uses 1–2 contacts in the same shape and requires prior system mode. Image pixels or normalized 0–1. Check changes and use fresh IDs."""
     return _response(*session.act(state_id=state_id, action=action, element_id=element_id,
         screenshot_id=screenshot_id, x=x, y=y, x2=x2, y2=y2, button=button, dx=dx, dy=dy,
-        duration_ms=duration_ms, text=text, keys=keys, settle_ms=settle_ms,
+        duration_ms=duration_ms, text=text, keys=keys, sequence=sequence, interval_ms=interval_ms, settle_ms=settle_ms,
         modifiers=modifiers, click_count=click_count, scroll_x=scroll_x, scroll_y=scroll_y, path=path,
-        strokes=strokes, pointer_mode=pointer_mode, compact_images=compact_images))
+        strokes=strokes, pointer_mode=pointer_mode, compact_images=compact_images, coord_space=coord_space,
+        contacts=contacts, pressure=pressure))
+
+
+flow = WindowFlow(session, window_action)
+
+
+@mcp.tool(structured_output=False)
+def window_batch(state_id: str, steps: list[dict[str, Any]], screenshot_id: str | None = None):
+    """1–16 ordered window_action objects, one window and mode. Supply screenshot_id once for pixels. Optional step expect={text} or {element_id,value_contains}. Stops on first failure, focus or target drift, or changed image before more pixel input. Returns step reports and the final state. No replay."""
+    return _response(*flow.batch(state_id, steps, screenshot_id))
+
+
+@mcp.tool(structured_output=False)
+def verify_window(state_id: str, expect: dict[str,str], timeout_ms: int = 0):
+    """Reobserve without input. Match text, title_contains, element_id, value_contains with element_id, or focused_element. Poll up to 10000 ms. Use the new state_id."""
+    return _response(*flow.verify(state_id, expect, timeout_ms))
+
+
+@mcp.tool(structured_output=False)
+def session_info(clear: bool = False) -> str:
+    """Get or clear the live state_id, goal category and last eight window handles/PIDs. No titles, keys or typed content."""
+    if clear:
+        session.forget()
+    return _json(session.info())
 
 
 @mcp.tool(structured_output=False)
@@ -217,9 +263,11 @@ def list_windows(
     include_cloaked: bool = False,
     query: str = "",
     compact: bool = False,
+    shell: bool = False,
 ) -> str:
-    """Find windows by title or process. Use compact=true for inexpensive selection. Full mode adds bounds, frame and class details."""
-    wins = win_core.list_windows(
+    """Find windows by title or process. Use compact=true for inexpensive selection. Use shell=true to discover visible taskbars, tray regions, Start and desktop surfaces without clicking."""
+    safety.check()
+    wins = win_core.shell_windows() if shell else win_core.list_windows(
         include_minimized=include_minimized,
         include_untitled=include_untitled,
         include_cloaked=include_cloaked,
@@ -231,7 +279,9 @@ def list_windows(
     if compact:
         fields = ("hwnd", "title", "process", "pid", "is_foreground", "is_minimized",
                   "owner_hwnd", "enabled", "elevated")
-        wins = [{key: win[key] for key in fields} for win in wins]
+        if shell:
+            fields += ("shell_role","bounds","region")
+        wins = [{key: win[key] for key in fields if key in win} for win in wins]
     return _json({"count": len(wins), "windows": wins})
 
 
@@ -246,6 +296,7 @@ def focus_window(
     session.discard()
     safety.check()
     target = win_core.resolve_window(hwnd=hwnd, title_contains=title_contains, process_contains=process_contains)
+    win_core.check_integrity(target)
     info = win_core.focus_window(target["hwnd"])
     b = info["bounds"]
     overlay.flash_rect(b["left"], b["top"], b["width"], b["height"], duration_ms=350, label=info["process"] or "focus")
@@ -268,6 +319,7 @@ def manage_window(
     session.discard()
     safety.check()
     target = win_core.resolve_window(hwnd=hwnd, title_contains=title_contains, process_contains=process_contains)
+    win_core.check_integrity(target)
     res = win_core.manage_window(target["hwnd"], action=action, x=x, y=y, width=width, height=height)
     safety.log("manage_window", {"hwnd": target["hwnd"], "op": action})
     return _json({"result": res})
@@ -321,8 +373,14 @@ def screenshot(
     grid: bool = False,
     grid_step: int = 200,
     save_path: str | None = None,
+    view: Literal["auto","scout","focus"] = "auto",
 ) -> list[TextContent | ImageContent]:
-    """Capture a DPI-aware screenshot (full virtual desktop, monitor, window, or region). Returns JSON transform + native image."""
+    """Capture one window, region, monitor or the full virtual desktop. Scout caps at 800px. Focus uses native resolution."""
+    safety.check()
+    if view == "scout":
+        max_dim = min(800, max_dim) if max_dim > 0 else 800
+    elif view == "focus":
+        max_dim = 0
     session.discard()
     region: dict[str, int] | None = None
     extra: dict[str, Any] = {}
@@ -359,6 +417,17 @@ def screenshot(
 
 
 @mcp.tool(structured_output=False)
+def zoom(screenshot_id: str, region: list[int], state_id: str | None = None,
+         grid: bool = False, show_cursor: bool = False) -> list[TextContent | ImageContent]:
+    """Fresh native crop from image [left,top,width,height]. Supply state_id for guarded window input. Omit it only for legacy screenshot images."""
+    safety.check()
+    if state_id is not None:
+        return _response(*session.zoom(state_id,screenshot_id,region,grid,show_cursor))
+    raw,fmt,tf = screen.zoom(screenshot_id,region,grid,show_cursor)
+    return _response({"screenshot": tf},(raw,fmt))
+
+
+@mcp.tool(structured_output=False)
 def ui_tree(
     hwnd: int | None = None,
     title_contains: str | None = None,
@@ -370,6 +439,7 @@ def ui_tree(
 ) -> str:
     """Inspect a window's Windows UI Automation tree. Assigns compact element IDs (#e1, #e2, ...) for element_action."""
     session.discard()
+    safety.check()
     win = win_core.resolve_window(hwnd=hwnd, title_contains=title_contains, process_contains=process_contains)
     snap = uia.snapshot_tree(
         win["hwnd"],
@@ -395,6 +465,7 @@ def find_ui_elements(
 ) -> str:
     """Search a window's UI Automation tree by name/query, control_type (e.g. Button, Edit), or automation_id."""
     session.discard()
+    safety.check()
     win = win_core.resolve_window(hwnd=hwnd, title_contains=title_contains, process_contains=process_contains)
     matches = uia.find_elements(
         win["hwnd"],
@@ -420,6 +491,7 @@ def element_action(
     session.discard()
     safety.check()
     meta = uia.get_element_meta(element_id)
+    win_core.check_integrity(win_core.resolve_window(hwnd=meta["hwnd"]))
     rect = meta.get("rect")
     if rect:
         overlay.flash_rect(
@@ -472,8 +544,15 @@ def _mouse(action, x=None, y=None, x2=None, y2=None, button="left", clicks=1, dx
     if x is not None and y is not None:
         px, py = screen.map_point(x, y, coord_space=coord_space, screenshot_id=screenshot_id)
     tf = screen.last_transform() if coord_space.strip().lower() == "image" else None
+    checked = set()
     def guard(point):
         safety.check()
+        hit = win_core.user32.WindowFromPoint(win_core.POINT(*point))
+        if not hit:
+            raise ValueError("No window at the requested point.")
+        if hit not in checked:
+            win_core.check_integrity(win_core.resolve_window(hwnd=hit))
+            checked.add(hit)
         if target:
             win_core.check_target(target["hwnd"], target["pid"], point)
         if tf and tf.get("hwnd"):
@@ -536,20 +615,36 @@ def keyboard_type(
     safety.check()
     m = method.strip().lower()
     target = win_core.resolve_window()
+    chars = _type_into(target, text, m, interval_ms, sensitive)
+    safety.log("keyboard_type", {"method": m, "chars": chars})
+    return _maybe_shot(include_screenshot and not sensitive, hwnd=target["hwnd"], extra={"typed_chars": chars, "method": m})
+
+
+def _type_into(target, text, m, interval_ms, sensitive):
+    win_core.check_integrity(target)
     def check():
         safety.check()
         win_core.check_target(target["hwnd"], target["pid"])
+    check()
+    focus = uia.focus_token(target["hwnd"])
+    if not focus:
+        raise ValueError("Cannot verify an unprotected focused control.")
+    def type_check():
+        check()
+        if uia.focus_token(target["hwnd"]) != focus:
+            raise ValueError("Text focus changed.")
+        check()
     if m == "clipboard":
         if sensitive:
             raise ValueError("Use Unicode input for sensitive text.")
-        win_core.paste_plain_text(text, check)
+        win_core.paste_plain_text(text, type_check)
         chars = len(text)
     elif m == "unicode":
-        chars = win_core.type_unicode_text(text, interval_ms=interval_ms, abort_check=check)
+        chars = win_core.type_unicode_text(text, interval_ms=interval_ms, abort_check=type_check,
+                                          chunk_size=1 if interval_ms else 24)
     else:
-        raise ValueError(f"Unsupported method: {method!r} (expected 'unicode' or 'clipboard')")
-    safety.log("keyboard_type", {"method": m, "chars": chars})
-    return _maybe_shot(include_screenshot and not sensitive, hwnd=target["hwnd"], extra={"typed_chars": chars, "method": m})
+        raise ValueError(f"Unsupported method: {m!r} (expected 'unicode' or 'clipboard')")
+    return chars
 
 
 @mcp.tool(structured_output=False)
@@ -562,6 +657,7 @@ def keyboard_hotkey(
     session.discard()
     safety.check()
     target = win_core.resolve_window()
+    win_core.check_integrity(target)
     def check():
         safety.check()
         win_core.check_target(target["hwnd"], target["pid"])
@@ -638,7 +734,7 @@ def wait_for(
 
 @mcp.tool(structured_output=False)
 def run_actions(steps: list[dict[str, Any]], include_screenshot: bool = True) -> list[TextContent | ImageContent]:
-    """Execute a short batch of actions sequentially in one turn, stopping on error or abort.
+    """Legacy shared input. Prefer window_batch for guarded steps. Stops on error or abort.
     Supported step types: click, double_click, right_click, move, scroll, drag, type, hotkey,
     element_action, focus_window, wait.
     """
@@ -647,6 +743,7 @@ def run_actions(steps: list[dict[str, Any]], include_screenshot: bool = True) ->
     if not 1 <= len(steps) <= 50:
         raise ValueError("Use a batch of 1 to 50 steps.")
     target = win_core.resolve_window()
+    win_core.check_integrity(target)
     results = []
     include_screenshot = include_screenshot and not any(step.get("sensitive") for step in steps)
 
@@ -662,6 +759,7 @@ def run_actions(steps: list[dict[str, Any]], include_screenshot: bool = True) ->
             if kind == "focus_window":
                 selected = win_core.resolve_window(hwnd=step.get("hwnd"), title_contains=step.get("title_contains"),
                                                    process_contains=step.get("process_contains"))
+                win_core.check_integrity(selected)
                 target = win_core.focus_window(selected["hwnd"])
                 result["hwnd"] = target["hwnd"]
             elif kind == "wait":
@@ -682,8 +780,8 @@ def run_actions(steps: list[dict[str, Any]], include_screenshot: bool = True) ->
                     reply = _mouse(kind, target=target, **args)
                     result.update(json.loads(reply[0].text))
                 elif kind == "type":
-                    result["chars"] = win_core.type_unicode_text(str(step["text"]),
-                        interval_ms=int(step.get("interval_ms", 0)), abort_check=check)
+                    result["chars"] = _type_into(target,str(step["text"]),"unicode",
+                                                   int(step.get("interval_ms",0)),True)
                 elif kind == "hotkey":
                     win_core.press_hotkey(step["keys"], on_self_esc=safety.mark_self_esc, abort_check=check)
                 elif kind == "element_action":
@@ -736,8 +834,7 @@ def control_state(
     """Inspect/manage emergency stop, overlay visibility, and recent audit log (status, resume, pause, set_overlay, logs)."""
     act = action.strip().lower()
     if act in ("resume", "pause"):
-        session.discard()
-        screen.invalidate()
+        session.forget()
     if act == "resume":
         safety.resume()
     elif act == "pause":

@@ -163,7 +163,8 @@ async def main():
             async with ClientSession(read, write) as client:
                 await client.initialize()
                 names = {t.name for t in (await client.list_tools()).tools}
-                assert len(names) == 20 and {"list_apps","get_window_state","window_action"} <= names
+                assert len(names) == 24 and {"list_apps","get_window_state","window_action","window_batch",
+                                             "verify_window","zoom","session_info"} <= names
                 print("MCP tools", len(names))
                 with Fixture() as f:
                     await asyncio.sleep(.15)
