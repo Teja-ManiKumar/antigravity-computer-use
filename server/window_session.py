@@ -11,6 +11,7 @@ from typing import Any
 from PIL import Image, ImageChops, ImageStat
 import win_core
 from window_capture import capture_window
+from safety import HumanIntervention
 from pointer import Gesture, ACTIONS, _wait
 from window_pointer import WindowPointer, check_window
 
@@ -490,11 +491,23 @@ class WindowSession:
             raise ValueError("Only drag takes x2, y2 and path.")
         return self._dispatch(obs, gesture, [points], "image")
 
-    def act(self, *, state_id, action, element_id, screenshot_id, x, y, x2, y2, button, dx, dy,
+    def act(self, *, state_id, **options):
+        obs = self.require(state_id)
+        mode = options.get("pointer_mode") or obs.options["pointer_mode"]
+        if mode == "system":
+            try:
+                with self.safety.shared_input():
+                    return self.act_observed(obs, **options)
+            except HumanIntervention as stop:
+                self.forget()
+                return stop.report(), None
+        return self.act_observed(obs, **options)
+
+    def act_observed(self, obs, *, action, element_id, screenshot_id, x, y, x2, y2, button, dx, dy,
             duration_ms, text, keys, settle_ms, modifiers, click_count, scroll_x, scroll_y, path,
             strokes=None, pointer_mode=None, compact_images=None, coord_space="image",
             sequence=None, interval_ms=40, contacts=None, pressure=None, hold_before_ms=0):
-        obs = self.require(state_id)
+        # The caller owns the shared input scope for the entire action or batch.
         self.discard()  # A failed attempt can also change focus or UI.
         win = obs.window
         action = action.strip().lower()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager
 from ctypes import wintypes
 import os
 import subprocess
@@ -558,9 +559,24 @@ def get_cursor_pos() -> tuple[int, int]:
     return int(pt.x), int(pt.y)
 
 
-def _send_inputs(items: list[INPUT]) -> int:
+def _send_inputs(items: list[INPUT], *, destination=None) -> int:
     if not items:
         return 0
+    if _cursor_watch is None:
+        return _inject(items)
+    # Sample immediately before sends as well as on the watcher thread. A fast
+    # path must not overwrite movement that happened between two timer ticks.
+    with _input_lock:
+        watch = _cursor_watch
+        if watch is not None and not _input_paused.is_set():
+            watch.poll()
+        sent = _inject(items)
+        if watch is not None and destination is not None:
+            watch.expected = destination
+        return sent
+
+
+def _inject(items: list[INPUT]) -> int:
     if _input_paused.is_set():
         for item in items:
             if item.type == INPUT_KEYBOARD and not (item.ki.dwFlags & KEYEVENTF_KEYUP):
@@ -632,7 +648,7 @@ def move_mouse(x: int, y: int, duration_ms: int = 0, steps: int = 12, abort_chec
     if duration_ms <= 0:
         nx, ny = _abs_mouse_coords(tx, ty)
         flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
-        _send_inputs([_mouse_input(nx, ny, flags | (0x2000 if precise else 0))])  # MOVE_NOCOALESCE
+        _send_inputs([_mouse_input(nx, ny, flags | (0x2000 if precise else 0))], destination=(tx, ty))  # MOVE_NOCOALESCE
         return get_cursor_pos()
 
     sx, sy = get_cursor_pos()
@@ -646,7 +662,8 @@ def move_mouse(x: int, y: int, duration_ms: int = 0, steps: int = 12, abort_chec
         ix = int(round(sx + (tx - sx) * t))
         iy = int(round(sy + (ty - sy) * t))
         nx, ny = _abs_mouse_coords(ix, iy)
-        _send_inputs([_mouse_input(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)])
+        _send_inputs([_mouse_input(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)],
+                     destination=(ix, iy))
         time.sleep(sleep_s)
     return get_cursor_pos()
 
@@ -672,6 +689,69 @@ _held_buttons: set[str] = set()
 _held_keys: set[int] = set()
 
 
+_BUTTON_VKS = {"left": 1, "right": 2, "middle": 4, "x1": 5, "x2": 6}
+_cursor_watch = None
+
+
+class SharedCursor:
+    """One short-lived expected position, synchronized with SendInput and owned buttons."""
+
+    def __init__(self, abort):
+        self.abort = abort
+        self.expected: tuple[int, int] | None = None
+        self.busy = False
+
+    @contextmanager
+    def watch(self):
+        global _cursor_watch
+        with _input_lock:
+            _check_latch()
+            if self.busy or (_cursor_watch is not None and _cursor_watch is not self):
+                raise RuntimeError("Shared input already in progress.")
+            if _cursor_watch is None:
+                self.expected = get_cursor_pos()
+                _cursor_watch = self
+            self.busy = True
+        try:
+            self.poll()
+            yield
+        finally:
+            with _input_lock:
+                try:
+                    self.poll()
+                finally:
+                    self.busy = False
+                    # A legacy mouse_action(down) may span calls. Keep guarding
+                    # the original point until its up or an abort releases it.
+                    if not _held_buttons or _input_paused.is_set():
+                        self.disarm_if_idle()
+
+    def disarm_if_idle(self):
+        global _cursor_watch
+        with _input_lock:
+            if not self.busy and _cursor_watch is self:
+                self.expected = None
+                _cursor_watch = None
+
+    def poll(self):
+        with _input_lock:
+            if _cursor_watch is not self or _input_paused.is_set():
+                return
+            try:
+                x, y = get_cursor_pos()
+                dx, dy = x - self.expected[0], y - self.expected[1]
+                moved = dx*dx + dy*dy > 3**2
+                buttons_changed = any(
+                    bool(user32.GetAsyncKeyState(vk) & 0x8000) != (button in _held_buttons)
+                    for button, vk in _BUTTON_VKS.items()
+                )
+            except OSError:
+                self.abort("cursor_unavailable")
+                return
+            if moved or buttons_changed:
+                self.abort("human_intervention")
+
+
 def mouse_button_event(button: str, state: str, abort_check: Any = None) -> None:
     btn = button.strip().lower()
     down_map = {
@@ -695,14 +775,16 @@ def mouse_button_event(button: str, state: str, abort_check: Any = None) -> None
     if state == "down" and abort_check:
         abort_check()
     with _input_lock:
+        if _cursor_watch is not None:
+            _cursor_watch.poll()
         if state == "down":
             _check_latch()
-            physical_vk = {"left": 1, "right": 2, "middle": 4, "x1": 5, "x2": 6}[btn]
+            physical_vk = _BUTTON_VKS[btn]
             if btn in _held_buttons or user32.GetAsyncKeyState(physical_vk) & 0x8000:
                 raise ValueError("Mouse button already held. Release it before acting.")
         elif btn not in _held_buttons:
             return
-        _send_inputs([_mouse_input(0, 0, flag, data)])
+        _inject([_mouse_input(0, 0, flag, data)])
         (_held_buttons.add if state == "down" else _held_buttons.discard)(btn)
 
 
@@ -716,8 +798,9 @@ def _key_event(vk: int, down: bool, abort_check: Any = None) -> None:
                 raise ValueError("Key already held. Release it before retrying.")
         elif vk not in _held_keys:
             return
-        _send_inputs([_key_input(vk=vk, scan=user32.MapVirtualKeyW(vk, 0),
-                                 flags=_vk_flags(vk, key_up=not down))])
+        send = _send_inputs if down else _inject
+        send([_key_input(vk=vk, scan=user32.MapVirtualKeyW(vk, 0),
+                         flags=_vk_flags(vk, key_up=not down))])
         (_held_keys.add if down else _held_keys.discard)(vk)
 
 

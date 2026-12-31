@@ -21,7 +21,7 @@ On compatible Win32 apps, it can even draw multi-stroke sketches in a background
 
 ## What it can do
 
-Version 0.6.0 adds precise drags, root-relative native crops, regional checks and interruption reports to the existing 24 tools. See [design notes](DESIGN.md) for limits and coordinate rules.
+Version 0.7.0 adds automatic mouse takeover detection during shared input. The independent pointer is still the default. All 24 tools remain available. See [design notes](DESIGN.md) for limits and coordinate rules.
 
 - **Inspect small targets.** Use a low-resolution scout image, then zoom one region at native resolution. Optional grounding offers UIA centers, OCR labels and up to six edge-rich regions on sparse views. Treat visual regions as places to inspect.
 - **Work in short batches.** Send up to 16 steps with optional checks. AGY refreshes after each action and returns step results and one final observation. A failed check stops the sequence. Earlier actions stay applied.
@@ -34,6 +34,12 @@ Version 0.6.0 adds precise drags, root-relative native crops, regional checks an
 - **Shared Windows mouse when needed:** switch to `pointer_mode="system"` with `activate=true` for apps that only respond to physical input, Alt chords, title bars, or drags across controls.
 - **Guarded actions:** single-use `state_id` tokens (120 s TTL), foreground/PID/class/bounds checks, hit-testing, pixel-drift checks beneath clicks, password redaction, and a replaceable UIA worker subprocess so a frozen app can't lock up the server.
 - **Instant kill switch:** double-tap `Escape` (within 450 ms) or press `Ctrl+Alt+F12` at any time to pause input and release keys/buttons pressed by the server.
+
+## Sharing the cursor
+
+For quiet work in a compatible window, leave the default independent pointer selected. To collaborate on the same cursor, use `get_window_state(hwnd=..., pointer_mode="system", activate=true)`. During shared actions and batches, move the mouse more than three physical pixels or press a different mouse button to take over. The server samples the cursor and buttons, releases its own held inputs on detection, and pauses with `reason="human_intervention"`. Use double Escape or Ctrl+Alt+F12 for an emergency stop.
+
+Check `control_state(action="status")` for the pause reason. Only after the user explicitly requests continuation, call `control_state(action="resume")` and obtain a new window state. Inspect partial effects before continuing. There is no automatic retry. Very brief changes between samples can be missed. Cursor movement by other software can also pause input.
 
 ## Requirements
 
@@ -98,8 +104,8 @@ For ink, ask AGY to draw several strokes in one action on a blank canvas and ver
 | Discovery & windows | `desktop_status`, `list_apps`, `list_windows`, `launch_app`, `focus_window`, `manage_window` |
 | `get_window_state` | Set `goal` to inspect, edit, draw, navigate, test, design, model, sketch or dimension to pin the main HWND. `grounding=true` adds candidates. |
 | `zoom` | `space="image"` (default) or `space="root"` for the original guarded image coordinates. Supply the current IDs and `region=[left,top,width,height]`. |
-| `window_action` | Drag with optional `hold_before_ms` (0–2000, default 0). `key_sequence` takes 1–32 chords, 0–500 ms interval and up to 12 s of requested timing. |
-| `window_batch` | Up to 16 steps. `recheck_ms` (0–5000 per step, default 0) polls failed `expect` checks. Supports `hold_before_ms` on drag or grouped down. Uses the same checks as verify_window. |
+| `window_action` | Check for human_intervention during shared actions. Drag with optional `hold_before_ms` (0–2000, default 0). `key_sequence` takes 1–32 chords, 0–500 ms interval and up to 12 s of requested timing. |
+| `window_batch` | Up to 16 steps. `recheck_ms` (0–5000 per step, default 0) polls failed `expect` checks. Supports `hold_before_ms` on drag or grouped down. Uses the same checks as verify_window. On takeover, inspect the stopped steps. |
 | `verify_window` | `expect` accepts text, title_contains, element_id, focused_element, value_contains or exact `value_equals` with element_id, optional `region` and `pixels` (changed, unchanged, stable). `timeout_ms` up to 10000. |
 | `session_info` | Live state, goal, `main_hwnd`, four `successful_state_ids` and eight recent handle/PID pairs. `clear=true` invalidates the state and clears history. |
 | Detailed inspection | `screenshot`, `ui_tree`, `find_ui_elements`, `wait_for` |
@@ -127,6 +133,7 @@ From `server/` on an unlocked Windows desktop (after running `.\install.ps1`), r
 .\.venv\Scripts\python.exe -B .\tests\verify_calculator.py --mouse
 .\.venv\Scripts\python.exe -B .\tests\verify_mouse.py
 .\.venv\Scripts\python.exe -B .\tests\verify_interrupt.py
+.\.venv\Scripts\python.exe -B .\tests\verify_takeover.py
 .\.venv\Scripts\python.exe -B .\tests\verify_ink.py
 .\.venv\Scripts\python.exe -B .\tests\verify_recovery.py
 .\.venv\Scripts\python.exe -B .\tests\verify_zoom.py
@@ -135,6 +142,8 @@ From `server/` on an unlocked Windows desktop (after running `.\install.ps1`), r
 .\.venv\Scripts\python.exe -B .\tests\verify_timing.py
 .\.venv\Scripts\python.exe -B .\tests\verify_touch.py
 ```
+
+For a hands-on test, run `.\.venv\Scripts\python.exe -B .\tests\verify_takeover.py --manual` from the installed server directory. Wait until the pointer lands on the left rectangle on the disposable AGY pad. Move it a few pixels during the five-second hold. The test checks the paused state, a balanced release and rejection of another command, then closes its private server. Run without `--manual` to test explicit resume and fresh actions automatically.
 
 ## Layout
 

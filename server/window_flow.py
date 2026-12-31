@@ -11,6 +11,7 @@ from pydantic import ConfigDict, ValidationError, create_model
 
 import win_core
 from pointer import ACTIONS, _wait
+from safety import HumanIntervention
 from screen_engine import ScreenEngine
 from window_session import validate_chords
 
@@ -355,6 +356,21 @@ class WindowFlow:
         initial = s.require(state_id)
         prepared = self._prepare(initial,steps,screenshot_id)
         reports = []
+        if initial.options["pointer_mode"] == "system" and any(
+                args["action"] != "verify" for _,_,args,_,_ in prepared):
+            try:
+                with s.safety.shared_input():
+                    return self._run(initial,prepared,reports,recheck_ms)
+            except HumanIntervention as stop:
+                s.forget()
+                if reports and not reports[-1]["ok"]:
+                    reports[-1]["reason"] = "human_intervention"
+                return {**stop.report(),"steps":reports},None
+        return self._run(initial,prepared,reports,recheck_ms)
+
+    def _run(self, initial, prepared, reports, recheck_ms):
+        s = self.session
+        state_id = initial.token
         image = None
         data = {}
         expected_focus = initial.focus
@@ -384,7 +400,8 @@ class WindowFlow:
                         if not now or any(was.get(k) != now.get(k) for k in
                                           ("rect","automation_id","type","name","is_password")):
                             raise ValueError("Element changed.")
-                    data,raw = s.act(state_id=state_id,screenshot_id=obs.transform["id"] if pixels else None,**args)
+                    data,raw = s.act_observed(s.require(state_id),
+                                              screenshot_id=obs.transform["id"] if pixels else None,**args)
                     item["dispatched"] = True
                     if data.get("refresh_error") or not s.last:
                         raise RuntimeError("Refresh failed.")

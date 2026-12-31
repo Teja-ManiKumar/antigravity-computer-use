@@ -2,6 +2,13 @@
 
 All notable changes to this plugin are documented here.
 
+## 0.7.0
+
+- System-mode actions and batches now yield to external mouse movement over three physical pixels or an unexpected sampled mouse-button state. The existing emergency latch releases server-held inputs and pauses further control. The independent pointer stays the default.
+- Interrupted shared actions report ok=false, paused=true, reason="human_intervention" and guidance. Batches retain their step reports. Wait for the user's explicit request, use control_state(action="resume") and get a new observation. No automatic resume or replay.
+- Guarded legacy shared mouse operations include presses that span calls. Emergency hotkeys take priority. Kept all 24 tools and the existing dependencies.
+- Added verify_takeover.py for live Windows input, a manual test mode, and simulated hotkey priority and threshold checks in verify_interrupt.py.
+
 ## 0.6.0
 
 - Added zoom(space="root") for fresh native crops in the original guarded image coordinates. Use the latest IDs. The returned screenshot.root preserves the source transform and reference IDs. Added layout and client origin checks, consistent pixel centers and sparse visual zoom hints with grounding=true. OCR stays opt-in.

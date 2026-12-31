@@ -13,6 +13,12 @@ Use list_windows(query="Calculator", compact=true). Match a single title and pro
 
 An independent mouse can work inside a compatible visible window even when another window covers it. For shared mouse, keyboard or semantic control add activate=true to get_window_state. If focus changes during a gesture, observe again. Choose the intended child dialog separately using owner_hwnd. Stop at an elevation, authentication or other protected prompt.
 
+## Who controls the mouse
+
+Prefer pointer_mode="independent" for compatible background windows or when the user wants the real cursor left alone. For explicit shared control, start with get_window_state(hwnd=..., pointer_mode="system", activate=true). During shared actions or batches, external movement over three physical pixels or a sampled mouse button mismatch pauses control and releases server-held inputs. Human takeover is automatic. Resume is manual.
+
+On reason="human_intervention", stop immediately. Tell the user that you yielded the mouse. Leave the pointer and focus where they are. Do not retry, switch to independent mode, dismiss a dialog, or resume on a timer. Check control_state(action="status") if needed. Only after the user explicitly says to continue, call control_state(action="resume"), select the intended window again and get a fresh observation. Check for partial effects before planning the next action. Historical IDs and earlier coordinates are invalid.
+
 ## Observe once, then act
 
 1. Call get_window_state(hwnd=...). Start with the compact text. The default adds a window image if UI Automation exposes no useful controls. Set include_screenshot=false to guarantee text only. Increase max_depth or max_elements if truncated.

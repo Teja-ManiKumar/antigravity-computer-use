@@ -3,7 +3,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic, sleep
 import os
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from mouse_pad import MousePad
 from window_pointer import WindowPointer
@@ -12,11 +12,61 @@ import win_core
 from pointer import Gesture
 
 
+def verify_priority():
+    # Feed the real watcher synthetic key states, without sending desktop hotkeys.
+    from safety import SafetyManager, HumanIntervention
+
+    def wait_for(predicate):
+        end = monotonic()+1
+        while not predicate():
+            assert monotonic()<end
+            sleep(.003)
+
+    positions = [(-100, 50)]
+    pressed = set()
+    def high_bit(vk):
+        return 0x8000 if vk in pressed else 0
+    with patch.object(win_core,"get_cursor_pos",side_effect=lambda:positions[0]), patch.object(
+            win_core.user32,"GetAsyncKeyState",side_effect=high_bit):
+        safety = SafetyManager()
+        try:
+            try:
+                with safety.shared_input():
+                    positions[0] = (-97,50)
+                    sleep(.05)
+                    assert not safety.status()["aborted"]
+                    positions[0] = (-96,50)
+                    wait_for(lambda:safety.status()["aborted"])
+            except HumanIntervention:
+                pass
+            else:
+                raise AssertionError("Unlatched movement")
+            assert safety.status()["reason"]=="human_intervention"
+            pressed.update([win_core.VK_CONTROL,win_core.VK_MENU,win_core.VK_F12])
+            wait_for(lambda:"Ctrl+Alt+F12" in safety.status()["reason"])
+            pressed.clear()
+            sleep(.065)
+            safety.resume()
+            for _ in range(2):
+                pressed.add(win_core.VK_ESCAPE)
+                sleep(.065)
+                pressed.clear()
+                sleep(.065)
+            assert "Double-tap Escape" in safety.status()["reason"]
+            safety.trigger_abort("human_intervention")
+            assert "Double-tap Escape" in safety.status()["reason"]
+            print("PASS simulated 3/4 px boundary on negative coordinates and both hotkey priorities")
+        finally:
+            safety.close()
+            safety.resume()
+
+
 def main():
     with TemporaryDirectory(prefix="cu-stop-") as temp:
         os.environ["LOCALAPPDATA"] = temp
         from safety import SafetyManager, EmergencyStopError
 
+        verify_priority()
         safety = SafetyManager(start_watcher=False)
         try:
             with MousePad() as pad:

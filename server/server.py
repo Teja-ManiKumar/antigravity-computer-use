@@ -18,7 +18,7 @@ from window_session import WindowSession
 from window_flow import WindowFlow
 from pointer import Gesture, ACTIONS
 from overlay import HighlightOverlay
-from safety import SafetyManager
+from safety import SafetyManager, HumanIntervention
 from screen_engine import ScreenEngine
 from uia_worker import UIAWorker
 
@@ -107,6 +107,17 @@ def _response(data, image):
     return result
 
 
+def _shared_call(operation, *args, **options):
+    """Route real input through one monitor, including legacy shared mouse entry points."""
+    safety.check()
+    try:
+        with safety.shared_input():
+            return operation(*args, **options)
+    except HumanIntervention as stop:
+        session.forget()
+        return _response(stop.report(), None)
+
+
 def _window_image(win, extra, **options):
     img, box, _ = capture_window(win)
     raw, fmt, tf = screen.encode(img, box["left"], box["top"], window=win, **options)
@@ -140,7 +151,7 @@ def get_window_state(
     grid: bool = False,
     show_cursor: bool = False,
 ) -> list[TextContent | ImageContent]:
-    """Observe one hwnd. Compact UIA first, optional window image with OCR. Scout caps at 800px, focus at 4096. grounding adds UIA/OCR centers and visual zoom hints on sparse canvases. Use current state_id plus element_id or screenshot_id. Unchanged images reuse pixels with fresh IDs. Setting goal pins the main HWND. Independent pointer by default. Use activate=true for keyboard or system input."""
+    """Observe one hwnd. Compact UIA first, optional window image with OCR. Scout caps at 800px, focus at 4096. grounding adds UIA/OCR centers and visual zoom hints on sparse canvases. Use current state_id plus element_id or screenshot_id. Unchanged images reuse pixels with fresh IDs. Setting goal pins the main HWND. Independent pointer by default. Use activate=true for keyboard or system input. System actions yield to external mouse input until explicit resume."""
     safety.check()
     if view != "auto" or grid or grounding or show_cursor:
         if include_screenshot is False:
@@ -200,7 +211,7 @@ def window_action(
     coord_space: Literal["image", "normalized"] = "image",
     hold_before_ms: int = 0,
 ) -> list[TextContent | ImageContent]:
-    """Use latest state_id. Element actions: invoke, toggle, select, expand, collapse, set_value, focus, scroll_into_view. Focused: type, hotkey, hold_key(keys,duration_ms), key_sequence(sequence of 1–32 chords,interval_ms). Click, double_click, right_click, middle_click, hover, move, hold, scroll by element_id or screenshot_id and x,y. Scroll dx right/dy up in notches or scroll_x right/scroll_y down in units, duration_ms smooths. Drag to x2,y2 via path with optional hold_before_ms (0–2000). Draw with strokes=[[[x,y],[x,y]],...]. Touch uses 1–2 contacts in the same shape and requires prior system mode. Image pixels or normalized 0–1. Check changes and use fresh IDs."""
+    """Use latest state_id. Element actions: invoke, toggle, select, expand, collapse, set_value, focus, scroll_into_view. Focused: type, hotkey, hold_key(keys,duration_ms), key_sequence(sequence of 1–32 chords,interval_ms). Click, double_click, right_click, middle_click, hover, move, hold, scroll by element_id or screenshot_id and x,y. Scroll dx right/dy up in notches or scroll_x right/scroll_y down in units, duration_ms smooths. Drag to x2,y2 via path with optional hold_before_ms (0–2000). Draw with strokes=[[[x,y],[x,y]],...]. Touch uses 1–2 contacts in the same shape and requires prior system mode. Image pixels or normalized 0–1. Check changes and use fresh IDs. On human_intervention, wait for explicit user resume. Never replay."""
     return _response(*session.act(state_id=state_id, action=action, element_id=element_id,
         screenshot_id=screenshot_id, x=x, y=y, x2=x2, y2=y2, button=button, dx=dx, dy=dy,
         duration_ms=duration_ms, text=text, keys=keys, sequence=sequence, interval_ms=interval_ms, settle_ms=settle_ms,
@@ -215,7 +226,7 @@ flow = WindowFlow(session, window_action)
 @mcp.tool(structured_output=False)
 def window_batch(state_id: str, steps: list[dict[str, Any]], screenshot_id: str | None = None,
                  recheck_ms: int = 0):
-    """1–16 ordered window_action objects, one window and mode. Supply screenshot_id once for pixels. Step expect supports verify_window checks including region, pixels and value_equals. recheck_ms (0–5000) polls unmet checks per step without replay. Stops on first failure, focus or target drift, or changed image before more pixel input. Returns step reports and the final state. No replay."""
+    """1–16 ordered window_action objects, one window and mode. Supply screenshot_id once for pixels. Step expect supports verify_window checks including region, pixels and value_equals. recheck_ms (0–5000) polls unmet checks per step without replay. Stops on first failure, focus or target drift, or changed image before more pixel input. Returns step reports and the final state. On human_intervention, wait for explicit user resume. No replay."""
     return _response(*flow.batch(state_id, steps, screenshot_id, recheck_ms))
 
 
@@ -502,7 +513,12 @@ def element_action(
             rect["left"], rect["top"], rect["width"], rect["height"],
             duration_ms=420, label=f"{action} #{element_id.lstrip('#')}",
         )
-    res = uia.act(element_id=element_id, action=action, text=text, clear=clear, abort_check=safety.check)
+    try:
+        with safety.shared_input():
+            res = uia.act(element_id=element_id, action=action, text=text, clear=clear, abort_check=safety.check)
+    except HumanIntervention as stop:
+        session.forget()
+        return _response(stop.report(), None)
     safety.log(
         "element_action",
         {
@@ -532,7 +548,7 @@ def mouse_action(
     screenshot_id: str | None = None,
 ) -> list[TextContent | ImageContent]:
     """Moves the shared Windows cursor. Prefer get_window_state + window_action for the independent mouse or drawing. Supports move, hover, hold, click, double_click, right_click, middle_click, down, up, drag, scroll with coord_space='screen' or 'image'."""
-    return _mouse(action, x, y, x2, y2, button, clicks, dx, dy, modifiers, coord_space,
+    return _shared_call(_mouse, action, x, y, x2, y2, button, clicks, dx, dy, modifiers, coord_space,
                   duration_ms, include_screenshot, screenshot_id)
 
 
@@ -742,6 +758,10 @@ def run_actions(steps: list[dict[str, Any]], include_screenshot: bool = True) ->
     Supported step types: click, double_click, right_click, move, scroll, drag, type, hotkey,
     element_action, focus_window, wait.
     """
+    return _shared_call(_run_actions, steps, include_screenshot)
+
+
+def _run_actions(steps, include_screenshot):
     session.discard()
     safety.check()
     if not 1 <= len(steps) <= 50:
@@ -835,7 +855,7 @@ def control_state(
     overlay_enabled: bool | None = None,
     log_limit: int = 20,
 ) -> str:
-    """Inspect/manage emergency stop, overlay visibility, and recent audit log (status, resume, pause, set_overlay, logs)."""
+    """Inspect/manage emergency stop, human_intervention, overlay visibility and logs (status, resume, pause, set_overlay, logs). Resume only at the user’s request, then obtain fresh state."""
     act = action.strip().lower()
     if act in ("resume", "pause"):
         session.forget()

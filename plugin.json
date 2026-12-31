@@ -1,8 +1,8 @@
 {
   "name": "computer-use",
   "displayName": "Computer Use",
-  "version": "0.6.0",
-  "description": "Control Windows apps with an independent pointer, timed drags, native panel zoom, regional checks, guarded batches, local OCR, drawing and optional foreground touch.",
+  "version": "0.7.0",
+  "description": "Control Windows apps with an independent pointer or a shared cursor that yields on mouse takeover. Includes native zoom, guarded batches, local OCR, drawing and touch.",
   "author": {
     "name": "Teja-ManiKumar",
     "url": "https://github.com/Teja-ManiKumar"
