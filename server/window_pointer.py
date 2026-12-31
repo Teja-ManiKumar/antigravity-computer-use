@@ -92,11 +92,22 @@ class WindowPointer:
         last = points[0]
         last_client = _client(hwnd, last)
         kind = gesture.kind
+        origin = gui.ClientToScreen(hwnd,(0,0))
+        bounds = gui.GetClientRect(hwnd)
 
         def check():
             self.check()
             if not self._owned(hwnd) or not gui.IsWindowEnabled(hwnd) or not gui.IsWindowVisible(hwnd):
                 raise RuntimeError("Target control changed. Inspect the window before retrying.")
+
+            if gui.ClientToScreen(hwnd,(0,0)) != origin or gui.GetClientRect(hwnd) != bounds:
+                raise RuntimeError("Target client moved or resized. Observe again.")
+
+        def held():
+            check()
+            if self.target(last) != hwnd:
+                raise ValueError("Control changed during hold. Observe again.")
+            self._show(last, kind)
 
         def send(msg, wp, lp):
             if not self._owned(hwnd):
@@ -109,7 +120,7 @@ class WindowPointer:
         if self.target(last) != hwnd:
             raise ValueError("Control beneath pointer changed. Observe again.")
         if kind == "move" and start and gesture.duration_ms:
-            for p in gesture.samples([start, last]):
+            for p in gesture.samples([start, last], independent=True):
                 check()
                 if self.target(p) != hwnd:
                     raise ValueError("Animated move crossed a different control. Use a direct move.")
@@ -138,17 +149,18 @@ class WindowPointer:
                 try:
                     send(down + (2 if double else 0), mask | bit | side, last_client)
                     if kind in ("drag", "draw"):
-                        for p in gesture.samples(points):
+                        if gesture.hold_before_ms:
+                            _wait(gesture.hold_before_ms / 1000, held)
+                        for p in gesture.samples(points, independent=True):
                             check()
+                            if self.target(p) != hwnd:
+                                raise ValueError("Drag crossed another control. Observe again.")
                             last_client = _client(hwnd, p)
                             last = p
                             send(wc.WM_MOUSEMOVE, mask | bit, last_client)
                             self._show(p, kind)
                     elif kind == "hold":
-                        def holding():
-                            check()
-                            self._show(last, kind)
-                        _wait(gesture.duration_ms / 1000, holding)
+                        _wait(gesture.duration_ms / 1000, held)
                 finally:
                     # Always release the original recipient even on pause. Never retarget an up.
                     send(down + 1, mask | side, last_client)

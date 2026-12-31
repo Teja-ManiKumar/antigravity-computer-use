@@ -756,15 +756,15 @@ def press_hotkey(keys: list[str], on_self_esc: Any = None, abort_check: Any = No
     pressed: list[int] = []
     try:
         for vk in vks:
-            if abort_check is not None:
-                abort_check()
+            if pressed:
+                time.sleep(.015)
             if vk == VK_ESCAPE and on_self_esc is not None:
                 on_self_esc()
+            # _key_event checks focus and the stop latch immediately before each down.
             _key_event(vk, True, abort_check)
             pressed.append(vk)
-            time.sleep(0.015)
-        end = time.monotonic()+hold_ms/1000
-        while (remaining := end-time.monotonic()) > 0:
+        end = time.perf_counter()+hold_ms/1000
+        while (remaining := end-time.perf_counter()) > 0:
             if hold_ms > 20 and abort_check:
                 abort_check()
             time.sleep(min(.016, remaining))

@@ -100,6 +100,7 @@ def _maybe_shot(
 
 
 def _response(data, image):
+    session.remember(data)
     result = [TextContent(type="text", text=_json(data))]
     if image:
         result.append(_image_content(*image))
@@ -135,11 +136,11 @@ def get_window_state(
     pointer_mode: Literal["independent", "system"] = "independent",
     view: Literal["auto", "scout", "focus"] = "auto",
     grounding: bool = False,
-    goal: Literal["inspect","edit","draw","navigate","test"] | None = None,
+    goal: Literal["inspect","edit","draw","navigate","test","design","model","sketch","dimension"] | None = None,
     grid: bool = False,
     show_cursor: bool = False,
 ) -> list[TextContent | ImageContent]:
-    """Observe one hwnd. Compact UIA first, optional window image with OCR. Scout caps at 800px, focus at 4096. grounding adds UIA/OCR target centers. Use current state_id plus element_id or screenshot_id. Unchanged images reuse pixels with fresh IDs. Independent pointer by default. Use activate=true for keyboard or system input."""
+    """Observe one hwnd. Compact UIA first, optional window image with OCR. Scout caps at 800px, focus at 4096. grounding adds UIA/OCR centers and visual zoom hints on sparse canvases. Use current state_id plus element_id or screenshot_id. Unchanged images reuse pixels with fresh IDs. Setting goal pins the main HWND. Independent pointer by default. Use activate=true for keyboard or system input."""
     safety.check()
     if view != "auto" or grid or grounding or show_cursor:
         if include_screenshot is False:
@@ -161,9 +162,7 @@ def get_window_state(
         if not target["is_foreground"] or target["is_minimized"]:
             win_core.focus_window(hwnd)
             safety.log("focus_window", {"hwnd": hwnd})
-    if goal is not None:
-        session.goal = goal
-    return _response(*session.observe(hwnd, include_text=include_text, include_screenshot=include_screenshot,
+    return _response(*session.observe(hwnd, goal=goal, include_text=include_text, include_screenshot=include_screenshot,
                          ocr=ocr, max_depth=max_depth, max_elements=max_elements, max_dim=max_dim,
                          compact_images=compact_images, pointer_mode=pointer_mode,
                          grounding=grounding, grid=grid, show_cursor=show_cursor))
@@ -199,34 +198,36 @@ def window_action(
     pointer_mode: Literal["system", "independent"] | None = None,
     compact_images: bool | None = None,
     coord_space: Literal["image", "normalized"] = "image",
+    hold_before_ms: int = 0,
 ) -> list[TextContent | ImageContent]:
-    """Use latest state_id. Element actions: invoke, toggle, select, expand, collapse, set_value, focus, scroll_into_view. Focused: type, hotkey, hold_key(keys,duration_ms), key_sequence(sequence of chords,interval_ms). Click, double_click, right_click, middle_click, hover, move, hold, scroll by element_id or screenshot_id and x,y. Scroll dx right/dy up in notches or scroll_x right/scroll_y down in units, duration_ms smooths. Drag to x2,y2 via path. Draw with strokes=[[[x,y],[x,y]],...]. Touch uses 1–2 contacts in the same shape and requires prior system mode. Image pixels or normalized 0–1. Check changes and use fresh IDs."""
+    """Use latest state_id. Element actions: invoke, toggle, select, expand, collapse, set_value, focus, scroll_into_view. Focused: type, hotkey, hold_key(keys,duration_ms), key_sequence(sequence of 1–32 chords,interval_ms). Click, double_click, right_click, middle_click, hover, move, hold, scroll by element_id or screenshot_id and x,y. Scroll dx right/dy up in notches or scroll_x right/scroll_y down in units, duration_ms smooths. Drag to x2,y2 via path with optional hold_before_ms (0–2000). Draw with strokes=[[[x,y],[x,y]],...]. Touch uses 1–2 contacts in the same shape and requires prior system mode. Image pixels or normalized 0–1. Check changes and use fresh IDs."""
     return _response(*session.act(state_id=state_id, action=action, element_id=element_id,
         screenshot_id=screenshot_id, x=x, y=y, x2=x2, y2=y2, button=button, dx=dx, dy=dy,
         duration_ms=duration_ms, text=text, keys=keys, sequence=sequence, interval_ms=interval_ms, settle_ms=settle_ms,
         modifiers=modifiers, click_count=click_count, scroll_x=scroll_x, scroll_y=scroll_y, path=path,
         strokes=strokes, pointer_mode=pointer_mode, compact_images=compact_images, coord_space=coord_space,
-        contacts=contacts, pressure=pressure))
+        contacts=contacts, pressure=pressure, hold_before_ms=hold_before_ms))
 
 
 flow = WindowFlow(session, window_action)
 
 
 @mcp.tool(structured_output=False)
-def window_batch(state_id: str, steps: list[dict[str, Any]], screenshot_id: str | None = None):
-    """1–16 ordered window_action objects, one window and mode. Supply screenshot_id once for pixels. Optional step expect={text} or {element_id,value_contains}. Stops on first failure, focus or target drift, or changed image before more pixel input. Returns step reports and the final state. No replay."""
-    return _response(*flow.batch(state_id, steps, screenshot_id))
+def window_batch(state_id: str, steps: list[dict[str, Any]], screenshot_id: str | None = None,
+                 recheck_ms: int = 0):
+    """1–16 ordered window_action objects, one window and mode. Supply screenshot_id once for pixels. Step expect supports verify_window checks including region, pixels and value_equals. recheck_ms (0–5000) polls unmet checks per step without replay. Stops on first failure, focus or target drift, or changed image before more pixel input. Returns step reports and the final state. No replay."""
+    return _response(*flow.batch(state_id, steps, screenshot_id, recheck_ms))
 
 
 @mcp.tool(structured_output=False)
-def verify_window(state_id: str, expect: dict[str,str], timeout_ms: int = 0):
-    """Reobserve without input. Match text, title_contains, element_id, value_contains with element_id, or focused_element. Poll up to 10000 ms. Use the new state_id."""
+def verify_window(state_id: str, expect: dict[str,Any], timeout_ms: int = 0):
+    """Reobserve without input. Match text, title_contains, element_id, value_contains or value_equals with element_id, focused_element, pixels=changed/unchanged/stable. Optional region=[left,top,width,height] in current image pixels. Stable compares two fresh samples. Poll up to 10000 ms. Use the new state_id."""
     return _response(*flow.verify(state_id, expect, timeout_ms))
 
 
 @mcp.tool(structured_output=False)
 def session_info(clear: bool = False) -> str:
-    """Get or clear the live state_id, goal category and last eight window handles/PIDs. No titles, keys or typed content."""
+    """Get or clear the live state_id, goal category, main_hwnd, four successful_state_ids (history only) and last eight window handles/PIDs. No titles, keys or typed content."""
     if clear:
         session.forget()
     return _json(session.info())
@@ -418,11 +419,14 @@ def screenshot(
 
 @mcp.tool(structured_output=False)
 def zoom(screenshot_id: str, region: list[int], state_id: str | None = None,
-         grid: bool = False, show_cursor: bool = False) -> list[TextContent | ImageContent]:
-    """Fresh native crop from image [left,top,width,height]. Supply state_id for guarded window input. Omit it only for legacy screenshot images."""
+         grid: bool = False, show_cursor: bool = False,
+         space: Literal["image","root"] = "image") -> list[TextContent | ImageContent]:
+    """Fresh native crop from image [left,top,width,height]. Use current state_id for window input. space=root reads the original scout coordinates with the latest IDs. Omit it only for legacy screenshot images."""
     safety.check()
     if state_id is not None:
-        return _response(*session.zoom(state_id,screenshot_id,region,grid,show_cursor))
+        return _response(*session.zoom(state_id,screenshot_id,region,grid,show_cursor,space))
+    if space != "image":
+        raise ValueError("Root coordinates require a guarded state_id.")
     raw,fmt,tf = screen.zoom(screenshot_id,region,grid,show_cursor)
     return _response({"screenshot": tf},(raw,fmt))
 

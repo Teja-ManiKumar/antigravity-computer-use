@@ -36,6 +36,13 @@ async def main():
             assert r["ok"] and monotonic()-start > .18, r["steps"]
             assert not any(win_core.user32.GetAsyncKeyState(i)&0x8000 for i in (16,17))
             print("PASS held Shift released, four timed chords verified in focused edit")
+            await call("window_batch",state_id=r["state_id"],steps=[
+                dict(action="hotkey",keys=["c"]),
+                dict(action="key_sequence",sequence=[["x"],["ctrl","control"]])],error="unique")
+            r = await call("window_action",state_id=r["state_id"],action="key_sequence",
+                           sequence=[["a"],["b"]]*16,interval_ms=5)
+            assert r["result"]["chords"] == 32 and "ab"*17 in str(r["accessibility"])
+            print("PASS 32 consecutive chords and duplicate-key rejection before any batch input")
         shell = await call("list_windows",shell=True)
         if win_core.user32.FindWindowW("Shell_TrayWnd",None):
             assert any(w["shell_role"] == "taskbar" for w in shell["windows"])

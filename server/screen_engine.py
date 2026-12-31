@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+import win32gui as gui
 import os
 import secrets
 import math
@@ -30,6 +32,21 @@ class ScreenEngine:
         self._lock = threading.Lock()
         self._last_transform: dict[str, Any] | None = None
 
+    @staticmethod
+    def layout_key(monitors=None):
+        displays = list_monitors() if monitors is None else monitors
+        if not displays:
+            raise ValueError("Display layout unavailable. Observe again.")
+        layout = [(m["device"],m["dpi"],m["bounds"]) for m in displays]
+        return hashlib.sha256(repr(layout).encode()).hexdigest()[:16]
+
+    @staticmethod
+    def check_layout(tf):
+        if tf and tf["layout"] != ScreenEngine.layout_key():
+            raise ValueError("Display layout or DPI changed. Observe again.")
+        if tf and tf["hwnd"] and list(gui.ClientToScreen(tf["hwnd"],(0,0))) != tf["client_origin_screen"]:
+            raise ValueError("Window client origin changed. Observe again.")
+
     def last_transform(self) -> dict[str, Any] | None:
         with self._lock:
             return dict(self._last_transform) if self._last_transform else None
@@ -55,6 +72,7 @@ class ScreenEngine:
             raise ValueError("No prior screenshot captured yet; call screenshot first or use coord_space='screen'.")
         if screenshot_id is not None and screenshot_id != tf["id"]:
             raise ValueError("Stale screenshot_id. Observe again.")
+        self.check_layout(tf)
         return self.project(tf, x, y)
 
     @staticmethod
@@ -96,13 +114,15 @@ class ScreenEngine:
     def image_point(tf, x, y):
         dx,dy = x-tf["origin_x"],y-tf["origin_y"]
         if 0 <= dx < tf["src_width"] and 0 <= dy < tf["src_height"]:
-            return (int(dx*tf["img_width"]/tf["src_width"]), int(dy*tf["img_height"]/tf["src_height"]))
+            return (int((int(dx)+.5)*tf["img_width"]/tf["src_width"]),
+                    int((int(dy)+.5)*tf["img_height"]/tf["src_height"]))
         return None
 
     def zoom(self, screenshot_id, region, grid, show_cursor):
         tf = self.last_transform()
         if not tf or screenshot_id != tf["id"]:
             raise ValueError("Stale screenshot_id. Capture again.")
+        self.check_layout(tf)
         crop = self.crop_box(tf, region)
         if tf["hwnd"]:
             from win_core import resolve_window
@@ -113,8 +133,6 @@ class ScreenEngine:
             img,box,_ = capture_window(win)
             img,box = self.native_crop(img,box,crop)
             return self.encode(img,*crop[:2],max_dim=0,grid=grid,show_cursor=show_cursor,window=win)
-        if tf.get("displays") != [m["bounds"] for m in list_monitors()]:
-            raise ValueError("Display layout changed. Capture again.")
         return self.capture(region=dict(zip(("left","top","width","height"),crop)),
                             max_dim=0, grid=grid, show_cursor=show_cursor)
 
@@ -187,20 +205,20 @@ class ScreenEngine:
             font = _load_font(12)
             first_x = ((left // step) + 1) * step if left % step else left
             for sx in range(first_x, left + src_w, step):
-                ix = int(round((sx - left) * img_w / src_w))
+                ix = int((sx - left + .5) * img_w / src_w)
                 draw.line([(ix, 0), (ix, img_h)], fill=(0, 180, 255, 85), width=1)
                 draw.rectangle([ix + 1, 1, ix + 44, 16], fill=(0, 0, 0, 155))
                 draw.text((ix + 3, 2), str(sx), fill=(255, 255, 255, 240), font=font)
             first_y = ((top // step) + 1) * step if top % step else top
             for sy in range(first_y, top + src_h, step):
-                iy = int(round((sy - top) * img_h / src_h))
+                iy = int((sy - top + .5) * img_h / src_h)
                 draw.line([(0, iy), (img_w, iy)], fill=(0, 180, 255, 85), width=1)
                 draw.rectangle([1, iy + 1, 44, iy + 16], fill=(0, 0, 0, 155))
                 draw.text((3, iy + 2), str(sy), fill=(255, 255, 255, 240), font=font)
 
         if show_cursor and left <= cursor_x < left + src_w and top <= cursor_y < top + src_h:
-            cx = int(round((cursor_x - left) * img_w / src_w))
-            cy = int(round((cursor_y - top) * img_h / src_h))
+            cx = int((cursor_x - left + .5) * img_w / src_w)
+            cy = int((cursor_y - top + .5) * img_h / src_h)
             draw.ellipse([cx - 8, cy - 8, cx + 8, cy + 8], outline=(255, 60, 60, 235), width=2)
             draw.line([(cx - 12, cy), (cx + 12, cy)], fill=(255, 60, 60, 235), width=1)
             draw.line([(cx, cy - 12), (cx, cy + 12)], fill=(255, 60, 60, 235), width=1)
@@ -241,8 +259,12 @@ class ScreenEngine:
             "cursor_screen": [cursor_x, cursor_y],
             "save_path": saved,
         }
-        if not window:
-            transform["displays"] = [m["bounds"] for m in list_monitors()]
+        monitors = list_monitors()
+        transform["layout"] = self.layout_key(monitors)
+        if window:
+            transform["client_origin_screen"] = list(gui.ClientToScreen(window["hwnd"], (0,0)))
+        else:
+            transform["displays"] = [m["bounds"] for m in monitors]
         if remember:
             with self._lock:
                 self._last_transform = transform

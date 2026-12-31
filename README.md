@@ -21,9 +21,9 @@ On compatible Win32 apps, it can even draw multi-stroke sketches in a background
 
 ## What it can do
 
-Version 0.5.0 adds four tools to the existing interface. See [design notes](DESIGN.md) for limits and coordinate rules.
+Version 0.6.0 adds precise drags, root-relative native crops, regional checks and interruption reports to the existing 24 tools. See [design notes](DESIGN.md) for limits and coordinate rules.
 
-- **Inspect small targets.** Use a low-resolution scout image, then zoom one region at native resolution. Optional grounding gives candidate centers from accessibility information and local OCR.
+- **Inspect small targets.** Use a low-resolution scout image, then zoom one region at native resolution. Optional grounding offers UIA centers, OCR labels and up to six edge-rich regions on sparse views. Treat visual regions as places to inspect.
 - **Work in short batches.** Send up to 16 steps with optional checks. AGY refreshes after each action and returns step results and one final observation. A failed check stops the sequence. Earlier actions stay applied.
 - **Use timed input.** Perform smooth wheel motion, hold a key or run a timed sequence of chords. Explicit foreground system mode supports touch taps, swipes, two-contact gestures and pressure input.
 - **Find shell surfaces.** Discover the visible taskbar, tray, desktop and open Start windows without mouse input. Inspect the returned window before acting.
@@ -75,6 +75,8 @@ Once enabled, just ask Antigravity naturally:
 
 For a dense interface, call get_window_state with view="scout", grounding=true and ocr=true. Choose the actual rectangle in that picture. Pass its state_id, screenshot_id and region=[left,top,width,height] to zoom. Use the new IDs and coordinates in the cropped image. Re-observe the window for a full view.
 
+For a viewport, confirm the application's pan binding. If it uses Shift and the middle button, use action="drag", button="middle", modifiers=["shift"], hold_before_ms=90, duration_ms=170 and observed start, waypoint and end pixels. Keep the entire path on one client control. If the image changed, inspect the result before issuing further pixel input. Use expect={"pixels":"stable","region":[left,top,width,height]} to compare two fresh samples and check an actual property with expect={"element_id":id,"value_equals":"10"}. A stable view alone says nothing about model dimensions.
+
 For a known checkbox with an observed ID e8, a batch can check a toggle before a second step. Substitute IDs from the live observation.
 
 ~~~json
@@ -94,20 +96,25 @@ For ink, ask AGY to draw several strokes in one action on a blank canvas and ver
 | Group | Tools |
 | --- | --- |
 | Discovery & windows | `desktop_status`, `list_apps`, `list_windows`, `launch_app`, `focus_window`, `manage_window` |
-| Guarded workflow (recommended) | `get_window_state`, `zoom`, `window_action`, `window_batch`, `verify_window`, `session_info` |
+| `get_window_state` | Set `goal` to inspect, edit, draw, navigate, test, design, model, sketch or dimension to pin the main HWND. `grounding=true` adds candidates. |
+| `zoom` | `space="image"` (default) or `space="root"` for the original guarded image coordinates. Supply the current IDs and `region=[left,top,width,height]`. |
+| `window_action` | Drag with optional `hold_before_ms` (0–2000, default 0). `key_sequence` takes 1–32 chords, 0–500 ms interval and up to 12 s of requested timing. |
+| `window_batch` | Up to 16 steps. `recheck_ms` (0–5000 per step, default 0) polls failed `expect` checks. Supports `hold_before_ms` on drag or grouped down. Uses the same checks as verify_window. |
+| `verify_window` | `expect` accepts text, title_contains, element_id, focused_element, value_contains or exact `value_equals` with element_id, optional `region` and `pixels` (changed, unchanged, stable). `timeout_ms` up to 10000. |
+| `session_info` | Live state, goal, `main_hwnd`, four `successful_state_ids` and eight recent handle/PID pairs. `clear=true` invalidates the state and clears history. |
 | Detailed inspection | `screenshot`, `ui_tree`, `find_ui_elements`, `wait_for` |
 | Direct / legacy controls | `element_action`, `mouse_action`, `keyboard_type`, `keyboard_hotkey`, `clipboard`, `run_actions` |
 | Overlay & safety | `highlight`, `control_state` |
 
 See [`skills/computer-use/SKILL.md`](skills/computer-use/SKILL.md) for exact field details and [`rules/AGENTS.md`](rules/AGENTS.md) for the always-on operating rules.
 
-Use the guarded workflow for new integrations. The lower-level input and run_actions tools are retained for compatibility. They share the desktop cursor or foreground keyboard. session_info retains only a goal category, eight recent handle/PID pairs and the current live state reference. The separate current observation includes accessibility data, OCR and a reduced preview. Clear both with session_info(clear=true).
+Use the guarded workflow for new integrations. The lower-level input and run_actions tools are retained for compatibility. They share the desktop cursor or foreground keyboard. Only the current state_id authorizes input. Historical IDs are references. The separate current observation includes accessibility data, OCR and a reduced preview. Clear both with session_info(clear=true).
 
 ## Stopping, privacy, and limits
 
 - **Pause instantly:** double-tap `Escape` (within 450 ms) or press `Ctrl+Alt+F12`. The server releases its own held keys and buttons and blocks further actions until you ask it to resume (`control_state(action="resume")`).
 - **Audit log:** rolling JSONL log at `%LOCALAPPDATA%\antigravity-computer-use\actions.jsonl`. Entries omit typed text, clipboard contents, window titles, launch arguments, and key sequences.
-- **Passwords & prompts:** password control values are redacted (`[REDACTED_PASSWORD]`) and writes to password fields are refused. UAC, lock screens, DRM overlays, and elevated (Admin) windows are blocked by Windows UIPI as expected.
+- **Passwords & prompts:** password control values are redacted (`[REDACTED_PASSWORD]`) and writes to password fields are refused. Avoid capturing sensitive screens. OCR and images can expose visible information. Leave elevated or protected prompts to the user.
 - **Independent mouse compatibility:** classic Win32 controls and custom canvases work well; apps that read raw input or require real cursor state (some Chromium/Electron, WinUI 3, or game windows) need `pointer_mode="system"`. The plugin will never silently fall back to taking over your real mouse.
 - **Draw limits per batch:** up to 96 strokes, 4,096 vertices, 64,000 physical pixels of travel, and 12 s requested duration.
 
@@ -123,6 +130,7 @@ From `server/` on an unlocked Windows desktop (after running `.\install.ps1`), r
 .\.venv\Scripts\python.exe -B .\tests\verify_ink.py
 .\.venv\Scripts\python.exe -B .\tests\verify_recovery.py
 .\.venv\Scripts\python.exe -B .\tests\verify_zoom.py
+.\.venv\Scripts\python.exe -B .\tests\verify_viewport.py
 .\.venv\Scripts\python.exe -B .\tests\verify_batch.py
 .\.venv\Scripts\python.exe -B .\tests\verify_timing.py
 .\.venv\Scripts\python.exe -B .\tests\verify_touch.py

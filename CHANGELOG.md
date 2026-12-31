@@ -2,6 +2,14 @@
 
 All notable changes to this plugin are documented here.
 
+## 0.6.0
+
+- Added zoom(space="root") for fresh native crops in the original guarded image coordinates. Use the latest IDs. The returned screenshot.root preserves the source transform and reference IDs. Added layout and client origin checks, consistent pixel centers and sparse visual zoom hints with grounding=true. OCR stays opt-in.
+- Added window_action(hold_before_ms=0) for a drag, including grouped down/move/up. Independent motion uses a four-pixel sampling interval before rounding and checks the receiving control at each sample. key_sequence accepts up to 32 chords within a 12-second requested timing budget. hold_key times the hold from the last key down. Motion, settling, hold and polling deadlines use a high-resolution counter.
+- Added expect.region, expect.pixels (changed, unchanged, stable) and expect.value_equals to verify_window and window_batch. Scoped text uses local UIA centers and visible OCR. window_batch(recheck_ms=0) can poll unmet expectations without repeating input. Interrupted batches report a reason and guidance, including after the last action.
+- Extended get_window_state(goal=...) with design, model, sketch and dimension. Setting goal pins the main window. session_info includes main_hwnd and up to four successful_state_ids. Clear and pause remove history.
+- Extended the Windows checks with a dense, owner-drawn test surface, repeated property labels, interruption cases, long keyboard sequences and mixed-scale coordinate tests. Kept the same 24 tools and dependencies.
+
 ## 0.5.0
 
 - Added native zoom from a window, desktop or monitor image, scout and focus views, optional target centers and normalized input. A guarded crop stays local to the original window even when covered.

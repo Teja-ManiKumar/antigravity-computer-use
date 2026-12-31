@@ -20,6 +20,9 @@ def main():
         safety = SafetyManager(start_watcher=False)
         try:
             with MousePad() as pad:
+                if win32gui.GetForegroundWindow() != pad.hwnd:
+                    win_core.focus_window(pad.hwnd)
+
                 def guard(point):
                     safety.check()
                     win_core.check_target(pad.hwnd, os.getpid(), point)

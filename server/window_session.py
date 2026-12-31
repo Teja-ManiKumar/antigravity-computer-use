@@ -30,6 +30,7 @@ class Observation:
     frame_key: tuple | None
     ocr: dict | None
     ocr_key: tuple | None
+    visible_ocr: list
 
 
 def signature(items: dict) -> tuple:
@@ -88,6 +89,53 @@ def _settle_ms(win, gesture):
     return 34 if gesture else 55
 
 
+def _density_hints(preview, tf, known):
+    """Rank edge-rich tiles on undecorated pixels. These are zoom suggestions only."""
+    w,h = preview.size
+    if min(w,h) < 24:
+        return []
+    nx,ny = min(18,max(1,w//48)),min(14,max(1,h//40))
+    base = preview.crop((0,0,w-1,h-1))
+    scores = {}
+    for offset in ((1,0,w,h-1),(0,1,w-1,h)):
+        edges = ImageChops.difference(base,preview.crop(offset))
+        tiles = edges.resize((nx,ny),Image.Resampling.BILINEAR)
+        for i,score in enumerate(tiles.tobytes()):
+            scores[i] = scores.get(i,0)+score
+    iw,ih = tf["img_width"],tf["img_height"]
+    hints = []
+    for i in sorted(scores,key=scores.get,reverse=True):
+        if scores[i] < 10 or len(hints) == 6:
+            break
+        row,col = divmod(i,nx)
+        l,r = col*iw//nx,(col+1)*iw//nx
+        t,b = row*ih//ny,(row+1)*ih//ny
+        x,y = (l+r)//2,(t+b)//2
+        if any(abs(x-p["x"]) < r-l and abs(y-p["y"]) < b-t for p in known+hints):
+            continue
+        if tf["origin_y"] + (y+.5)*tf["src_height"]/ih < tf["client_origin_screen"][1]:
+            continue
+        hints.append(dict(source="visual",confidence="low",region=[l,t,r-l,b-t],x=x,y=y))
+    return hints
+
+
+def validate_chords(action, keys, sequence, interval_ms, duration_ms):
+    chords = sequence if action == "key_sequence" else [keys]
+    if not 1 <= len(chords) <= 32 or not 0 <= interval_ms <= 500:
+        raise ValueError("Use 1–32 chords with 0–500 ms between them.")
+    hold = (duration_ms if duration_ms is not None else 400) if action == "hold_key" else 20
+    if not 1 <= hold <= 5000:
+        raise ValueError("Use hold_key duration_ms of 1–5000.")
+    total = (len(chords)-1)*interval_ms
+    for chord in chords:
+        if not 1 <= len(chord) <= 6 or len({win_core.resolve_vk(k) for k in chord}) != len(chord):
+            raise ValueError("Use up to six unique keys per chord.")
+        total += hold + 15*(len(chord)-1)
+    if total > 12000:
+        raise ValueError("Split keyboard sequences longer than 12 seconds.")
+    return chords,hold
+
+
 class WindowSession:
     def __init__(self, screen, uia, safety, overlay):
         self.screen = screen
@@ -97,6 +145,8 @@ class WindowSession:
         self.last: Observation | None = None
         self.local_pointer = None
         self.recent = []
+        self.main_hwnd = None
+        self.successful = []
         self.goal = None
 
     def forget(self):
@@ -104,7 +154,16 @@ class WindowSession:
         self.local_pointer = None
         self.goal = None
         self.recent.clear()
+        self.main_hwnd = None
+        self.successful.clear()
         self.screen.invalidate()
+
+    def remember(self, data):
+        # Only IDs visible to the caller. No hidden batch or polling states.
+        if (self.last and data.get("state_id") == self.last.token
+                and data.get("ok",True) and data.get("matched",True)
+                and not data.get("capture_error") and not data.get("refresh_error")):
+            self.successful = [self.last.token] + self.successful[:3]
 
     def info(self):
         if self.safety.status()["aborted"]:
@@ -114,6 +173,7 @@ class WindowSession:
             self.discard()
             obs = None
         return {"state_id": obs.token if obs else None, "goal": self.goal,
+                "main_hwnd": self.main_hwnd, "successful_state_ids": list(self.successful),
                 "recent": [{"hwnd":h,"pid":p} for h,p in self.recent]}
 
 
@@ -127,17 +187,21 @@ class WindowSession:
             raise ValueError("Stale or expired state_id. Call get_window_state again.")
         return obs
 
-    def zoom(self, state_id, screenshot_id, region, grid=False, show_cursor=False):
+    def zoom(self, state_id, screenshot_id, region, grid=False, show_cursor=False, space="image"):
         obs = self.require(state_id)
         if not obs.transform or obs.transform["id"] != screenshot_id:
             raise ValueError("Stale screenshot_id. Observe again.")
         if not _same_window(win_core.resolve_window(hwnd=obs.window["hwnd"]), obs.window):
             raise ValueError("Window changed. Observe again.")
-        area = self.screen.crop_box(obs.transform, region)
-        options = dict(obs.options, area=area, grid=grid, show_cursor=show_cursor, include_screenshot=True)
-        return self.observe(obs.window["hwnd"], **options)
+        self.screen.check_layout(obs.transform)
+        tf = obs.transform
+        root = tf.get("root") or dict(state_id=obs.token, **{k:tf[k] for k in
+            ("id","origin_x","origin_y","src_width","src_height","img_width","img_height")})
+        area = self.screen.crop_box(root if space == "root" else tf, region)
+        options = dict(obs.options, area=area, root=root, grid=grid, show_cursor=show_cursor, include_screenshot=True)
+        return self.observe(obs.window["hwnd"], previous=obs, force_image=True, **options)
 
-    def _targets(self, elements, tf, ocr):
+    def _targets(self, elements, tf, rows, preview):
         targets = []
         for m in elements.values():
             r = m.get("rect")
@@ -148,11 +212,14 @@ class WindowSession:
                 targets.append(dict(source="uia",element_id=m["id"],role=m["type"],x=point[0],y=point[1],
                                     confidence="high" if m.get("patterns") else "medium"))
         targets.sort(key=lambda t: t["confidence"] != "high")
-        for row in (ocr or {}).get("lines", [])[:16]:
-            targets.append(dict(source="ocr",confidence="low",x=row["x"],y=row["y"],text=row["text"][:64]))
-        return targets[:40]
+        labels = [dict(source="ocr",confidence="low",x=r["x"],y=r["y"],text=r["text"][:64])
+                  for r in rows[:16]]
+        hints = []
+        if len(targets) < 8 and not any(m["is_password"] for m in elements.values()):
+            hints = _density_hints(preview,tf,targets+labels)
+        return targets[:40-len(labels)-len(hints)] + labels + hints
 
-    def observe(self, hwnd: int, previous: Observation | None = None, **options):
+    def observe(self, hwnd: int, previous: Observation | None = None, force_image=False, **options):
         self.safety.check()
         cached = previous or self.last
         self.discard()
@@ -176,6 +243,7 @@ class WindowSession:
         else:
             self.local_pointer = None
         lines = {}
+        rows = []
         ocr = ocr_key = None
         image = preview = tf = frame_key = None
         document_info = ()
@@ -218,6 +286,11 @@ class WindowSession:
                 m["name"].lower() not in ("system", "minimize", "maximize", "restore", "close")
                 for m in elements.values())
         if need_image:
+            layout = self.screen.layout_key()
+            if options.get("area") and previous:
+                if win["bounds"] != previous.window["bounds"]:
+                    raise ValueError("Window moved or resized. Observe again.")
+                self.screen.check_layout(previous.transform)
             try:
                 prior = None
                 if (options["ocr"] and cached and cached.ocr and "error" not in cached.ocr
@@ -229,11 +302,15 @@ class WindowSession:
                     ocr = cached.ocr
                     data["ocr_reused"] = True
                 origin = box["left"],box["top"]
+                root = options.get("root")
+                if root and (*origin,*img.size) != tuple(root[k] for k in ("origin_x","origin_y","src_width","src_height")):
+                    raise ValueError("Source frame changed. Observe again.")
                 img,box = self.screen.native_crop(img,box,options.get("area"))
                 digest = ocr_key[1] if ocr_key and not options.get("area") else hashlib.sha256(img.tobytes()).digest()
                 marker = win_core.get_cursor_pos() if options.get("show_cursor") else None
                 frame_key = (box["left"],box["top"],img.size,digest,marker)
-                if previous and previous.transform and previous.frame_key == frame_key and options["compact_images"]:
+                if (not force_image and previous and previous.transform and previous.frame_key == frame_key
+                        and options["compact_images"] and previous.transform["layout"] == layout):
                     prev = previous.transform
                     preview = previous.preview
                     tf = dict(prev, id=secrets.token_urlsafe(9), cursor_screen=list(win_core.get_cursor_pos()),
@@ -245,31 +322,51 @@ class WindowSession:
                             grid=options.get("grid",False),show_cursor=options.get("show_cursor",False),
                             window=win, remember=False)
                     image = (raw, fmt)
+                if root:
+                    tf["root"] = root
                 data["screenshot"] = tf
-                projected = None
                 if ocr is not None:
-                    rows = []
+                    protected = [m["rect"] for m in elements.values() if m["is_password"] and m.get("rect")]
+                    allowed = []
                     for line in ocr.get("lines", []):
+                        l,t,r,b = line["box"]
+                        l,r = origin[0]+l,origin[0]+r
+                        t,b = origin[1]+t,origin[1]+b
+                        if any(l < m["right"] and r > m["left"] and b > m["top"] and t < m["bottom"]
+                               for m in protected):
+                            continue
+                        allowed.append(line)
+                        if root and (l < box["left"] or t < box["top"] or
+                                     r > box["left"]+img.width or b > box["top"]+img.height):
+                            continue
                         p = self.screen.image_point(tf, origin[0]+line["x"], origin[1]+line["y"])
                         if p:
-                            rows.append(dict(line, x=p[0], y=p[1]))
-                    projected = dict(ocr, lines=rows)
+                            rows.append(dict(text=line["text"], x=p[0], y=p[1]))
+                    if protected:
+                        ocr = dict(ocr, lines=allowed)
                     if image:
-                        data["ocr"] = projected
+                        data["ocr"] = dict(ocr, lines=rows)
                 if options.get("grounding") and image:
-                    data["targets"] = self._targets(elements, tf, projected)
+                    data["targets"] = self._targets(elements, tf, rows, preview)
             except Exception as exc:
-                if not data.get("accessibility"):
+                if options.get("area") or not data.get("accessibility"):
                     raise
                 data["capture_error"] = str(exc) or type(exc).__name__
+            if tf and (tf["layout"] != layout or self.screen.layout_key() != layout):
+                raise ValueError("Display layout changed during capture. Observe again.")
         current = win_core.resolve_window(hwnd=hwnd)
         if not _same_window(current, win) or current["is_foreground"] != win["is_foreground"]:
             raise RuntimeError("Window changed during observation. Observe again.")
         self.safety.check()
         identity = (win["hwnd"],win["pid"])
         self.recent = [identity] + [i for i in self.recent if i != identity][:7]
+        if options.get("goal") is not None:
+            self.goal = options.pop("goal")
+            self.main_hwnd = hwnd
+        elif self.main_hwnd is None:
+            self.main_hwnd = hwnd
         self.last = Observation(secrets.token_urlsafe(12), time.monotonic(), win, options,
-                                elements, focus, tf, preview, (signature(elements), document_info), lines, frame_key, ocr, ocr_key)
+                                elements, focus, tf, preview, (signature(elements), document_info), lines, frame_key, ocr, ocr_key, rows)
         data.update(state_id=self.last.token, expires_in_s=120,
                     elapsed_ms=round((time.monotonic()-started)*1000))
         return data, image
@@ -299,8 +396,8 @@ class WindowSession:
             if not obs.preview or new.size != obs.preview.size:
                 raise ValueError("Window image size changed. Observe again.")
             for px, py in {p for points in paths for p in (points[0], points[-1])}:
-                ix = int((px - box["left"]) * new.width / img.width)
-                iy = int((py - box["top"]) * new.height / img.height)
+                ix = int((px - box["left"] + .5) * new.width / img.width)
+                iy = int((py - box["top"] + .5) * new.height / img.height)
                 crop = (max(0, ix-18), max(0, iy-14), min(new.width, ix+19), min(new.height, iy+15))
                 current = new.crop(crop)
                 reference = obs.preview.crop(crop)
@@ -341,6 +438,7 @@ class WindowSession:
             targets.append(target)
         if via == "image" and gesture.kind != "move":
             self._check_pixels(obs, paths)
+        self.screen.check_layout(obs.transform)
         for points, target in zip(paths, targets):
             if local:
                 previous = self.local_pointer
@@ -386,6 +484,8 @@ class WindowSession:
                     raise ValueError("Use up to 128 intermediate [x,y] waypoints.")
                 points.extend(self.screen.project(tf, *pair) for pair in path)
             points.append(self.screen.project(tf, x2, y2))
+            if sum(math.dist(a,b) for a,b in zip(points,points[1:])) > 64000:
+                raise ValueError("Split long drags into smaller gestures.")
         elif x2 is not None or y2 is not None or path:
             raise ValueError("Only drag takes x2, y2 and path.")
         return self._dispatch(obs, gesture, [points], "image")
@@ -393,7 +493,7 @@ class WindowSession:
     def act(self, *, state_id, action, element_id, screenshot_id, x, y, x2, y2, button, dx, dy,
             duration_ms, text, keys, settle_ms, modifiers, click_count, scroll_x, scroll_y, path,
             strokes=None, pointer_mode=None, compact_images=None, coord_space="image",
-            sequence=None, interval_ms=40, contacts=None, pressure=None):
+            sequence=None, interval_ms=40, contacts=None, pressure=None, hold_before_ms=0):
         obs = self.require(state_id)
         self.discard()  # A failed attempt can also change focus or UI.
         win = obs.window
@@ -420,6 +520,7 @@ class WindowSession:
         win_core.check_integrity(win)
         if not _same_window(win_core.resolve_window(hwnd=win["hwnd"]), win):
             raise ValueError("Target changed since observation. Observe again.")
+        self.screen.check_layout(obs.transform)
         self._check(obs, independent)
         if coord_space == "normalized":
             tf = obs.transform
@@ -447,8 +548,8 @@ class WindowSession:
             raise ValueError("Only key_sequence takes sequence.")
         gesture = None
         if action in ACTIONS:
-            gesture = Gesture.parse(action, button, click_count, modifiers, dx, dy, scroll_x, scroll_y, duration_ms)
-        elif button != "left" or dx or dy or modifiers or scroll_x or scroll_y or click_count != 1:
+            gesture = Gesture.parse(action, button, click_count, modifiers, dx, dy, scroll_x, scroll_y, duration_ms, hold_before_ms)
+        elif hold_before_ms or button != "left" or dx or dy or modifiers or scroll_x or scroll_y or click_count != 1:
             raise ValueError("Mouse arguments require a pointer action.")
         if element_id is not None and action != "type":
             if pointing or action not in (ACTIONS - {"drag","draw"}) | {
@@ -489,19 +590,10 @@ class WindowSession:
                 count = win_core.type_unicode_text(text, abort_check=check_focus, chunk_size=24)
                 result = {"action": action, "chars": count}
             else:
-                chords = sequence if action == "key_sequence" else [keys]
-                if not 1 <= len(chords) <= 16 or not 0 <= interval_ms <= 500:
-                    raise ValueError("Use 1–16 chords with 0–500 ms between them.")
-                hold = (duration_ms if duration_ms is not None else 400) if action == "hold_key" else 20
-                if not 1 <= hold <= 5000:
-                    raise ValueError("Use hold_key duration_ms of 1–5000.")
-                for chord in chords:
-                    if not 1 <= len(chord) <= 6 or len({win_core.resolve_vk(k) for k in chord}) != len(chord):
-                        raise ValueError("Use up to six unique keys per chord.")
+                chords,hold = validate_chords(action, keys, sequence, interval_ms, duration_ms)
                 for i, chord in enumerate(chords):
                     if i:
                         _wait(interval_ms / 1000, lambda: self._check(obs))
-                    check_focus()
                     win_core.press_hotkey(chord, on_self_esc=self.safety.mark_self_esc,
                                           abort_check=check_focus, hold_ms=hold)
                 result = {"action":action,"chords":len(chords)}
@@ -528,7 +620,7 @@ class WindowSession:
         self.safety.log("window_action", {"op": action, "hwnd": win["hwnd"]})
         if settle_ms is None:
             settle_ms = _settle_ms(win, gesture)
-        time.sleep(min(1, max(0, settle_ms / 1000)))
+        _wait(min(1, max(0, settle_ms / 1000)), self.safety.check)
         self.safety.check()
         try:
             current = win_core.resolve_window(hwnd=win["hwnd"])

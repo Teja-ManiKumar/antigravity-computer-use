@@ -38,9 +38,11 @@ async def _ocr(bitmap: SoftwareBitmap) -> dict:
         boxes = [w.bounding_rect for w in line.words]
         if not boxes:
             continue
-        x = (min(b.x for b in boxes) + max(b.x + b.width for b in boxes)) / 2
-        y = (min(b.y for b in boxes) + max(b.y + b.height for b in boxes)) / 2
-        lines.append({"text": line.text[:240], "x": x, "y": y})
+        left, top = min(b.x for b in boxes), min(b.y for b in boxes)
+        right = max(b.x + b.width for b in boxes)
+        bottom = max(b.y + b.height for b in boxes)
+        lines.append({"text": line.text[:240], "x": int((left+right)/2), "y": int((top+bottom)/2),
+                      "box": (left, top, right, bottom)})
         if len(lines) >= 100:
             break
     return {"language": engine.recognizer_language.language_tag, "lines": lines,

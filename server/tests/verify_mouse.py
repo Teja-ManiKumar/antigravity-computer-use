@@ -44,6 +44,11 @@ async def measure(client, pad):
         print(op, [e[1:] for e in events], "span_ms", round(events[-1][0]-events[0][0],1) if events else 0)
         return result, events
 
+    # WGC includes the animated non-client caption. Establish an active, settled
+    # window before asserting that the exact frame digest remains unchanged.
+    if win_core.user32.GetForegroundWindow() != pad.hwnd:
+        win_core.focus_window(pad.hwnd)
+        await asyncio.sleep(.55)
     state = await call("get_window_state", hwnd=pad.hwnd, activate=True, pointer_mode="system", include_text=False, max_dim=480)
     first = state["screenshot"]["id"]
     assert state["screenshot"]["img_width"] == 480
@@ -75,7 +80,7 @@ async def measure(client, pad):
     assert [e[1] for e in events] == ["middle+", "middle-"]
     assert any(e[1] == "move" and e[3] > 225 and e[4] & 20 == 20 for e in pad.events)
     state, events = await act(state, "hold", 104, 149, duration_ms=90)
-    assert events[1][0]-events[0][0] >= 80 and not events[1][4]
+    assert events[1][0]-events[0][0] >= 80 and not events[1][4], events
     state, events = await act(state, "hover", 366, 149)
     assert not events
     pad.events.clear()

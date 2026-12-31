@@ -10,7 +10,8 @@ import win32event
 
 
 class Fixture:
-    def __init__(self):
+    def __init__(self, panels=False):
+        self.panels = panels
         self.title = "AGY test " + uuid.uuid4().hex[:8]
         self.ready = threading.Event()
         self.stop = threading.Event()
@@ -71,6 +72,9 @@ class Fixture:
                                 26, 108, 220, 36, self.hwnd, 102)
             create("EDIT", "PRIVATE_FIXTURE", child | wc.WS_BORDER | wc.ES_PASSWORD,
                    26, 165, 230, 30, self.hwnd, 103)
+            if self.panels:
+                create("STATIC","Radius 10",child,270,108,100,32,self.hwnd,104)
+                create("STATIC","Radius 20",child,385,108,100,32,self.hwnd,105)
             gui.ShowWindow(self.hwnd, wc.SW_SHOW)
             gui.UpdateWindow(self.hwnd)
             gui.SetFocus(self.edit)

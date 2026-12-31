@@ -16,10 +16,12 @@ MODIFIERS = {"ctrl": 17, "control": 17, "shift": 16, "alt": 18}
 
 
 def _wait(seconds, check):
-    end = time.monotonic() + seconds
+    # The Windows Python 3.12 monotonic clock can tick in 15.625 ms increments.
+    # Use the high-resolution counter for input and settle deadlines.
+    end = time.perf_counter() + seconds
     while True:
         check()
-        remaining = end - time.monotonic()
+        remaining = end - time.perf_counter()
         if remaining <= 0:
             return
         time.sleep(min(.016, remaining))
@@ -54,9 +56,10 @@ class Gesture:
     modifiers: tuple[int, ...]
     wheel: tuple[int, int]
     duration_ms: int
+    hold_before_ms: int = 0
 
     @classmethod
-    def parse(cls, action, button, click_count, modifiers, dx, dy, scroll_x, scroll_y, duration_ms):
+    def parse(cls, action, button, click_count, modifiers, dx, dy, scroll_x, scroll_y, duration_ms, hold_before_ms=0):
         if action not in ACTIONS:
             raise ValueError("Unsupported pointer action.")
         kind = {"double_click": "click", "right_click": "click", "middle_click": "click",
@@ -85,15 +88,17 @@ class Gesture:
         vks = [MODIFIERS.get(key.strip().lower()) for key in modifiers or []]
         if None in vks or len(vks) != len(set(vks)):
             raise ValueError("Modifiers must be unique Ctrl, Shift or Alt keys.")
-        return cls(kind, button, count, tuple(vks), wheel, duration_ms)
+        if not 0 <= hold_before_ms <= 2000 or (hold_before_ms and kind != "drag"):
+            raise ValueError("hold_before_ms requires drag and must be 0–2000.")
+        return cls(kind, button, count, tuple(vks), wheel, duration_ms, hold_before_ms)
 
     def wheel_frames(self, check):
         # Difference cumulative rounded positions, so both signed totals stay exact.
         count = min(120, max(1, math.ceil(self.duration_ms/16)), max(map(abs,self.wheel)))
-        start = time.monotonic()
+        start = time.perf_counter()
         previous = (0,0)
         for i in range(1,count+1):
-            _wait(start + self.duration_ms*i/(1000*count) - time.monotonic(), check)
+            _wait(start + self.duration_ms*i/(1000*count) - time.perf_counter(), check)
             current = tuple(round(d*i/count) for d in self.wheel)
             yield tuple(a-b for a,b in zip(current, previous))
             previous = current
@@ -126,7 +131,7 @@ class Gesture:
             _wait(.008, at_start)
             if self.kind in ("drag", "draw"):
                 with button_down(self.button, at_start):
-                    _wait(.006, at_start)
+                    _wait(max(.006, self.hold_before_ms / 1000), at_start)
                     self._trace(points, guard)
                 return
             for i in range(self.count):
@@ -138,18 +143,18 @@ class Gesture:
                     else:
                         time.sleep(.016)
 
-    def samples(self, points):
+    def samples(self, points, *, independent=False):
         """Pace the polyline by distance and retain every supplied vertex."""
         lengths = [math.dist(p, q) for p, q in zip(points, points[1:])]
         total = sum(lengths) or 1
-        deadline = time.monotonic()
+        deadline = time.perf_counter()
         for a, b, length in zip(points, points[1:], lengths):
             ms = self.duration_ms * length / total
-            spacing = 4 if self.kind == "draw" else 36
+            spacing = 4 if independent or self.kind == "draw" else 36
             steps = max(1, math.ceil(ms / 9), math.ceil(length / spacing))
             for i in range(1, steps + 1):
                 deadline += ms / (1000 * steps)
-                remaining = deadline - time.monotonic()
+                remaining = deadline - time.perf_counter()
                 if remaining > 0:
                     time.sleep(remaining)
                 yield tuple(round(x + (y-x)*i/steps) for x, y in zip(a, b))
