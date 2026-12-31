@@ -1,0 +1,114 @@
+<p align="center">
+  <img src="assets/logo.svg" width="84" alt="Antigravity Computer Use logo" />
+</p>
+
+<h1 align="center">Antigravity Computer Use</h1>
+
+<p align="center">
+  A local Windows 10/11 desktop control plugin for Antigravity over MCP.<br />
+  Compact accessibility trees, window-only screenshots, local OCR, and an independent pointer that leaves your real mouse alone when an app supports it.
+</p>
+
+---
+
+This plugin lets Antigravity inspect and drive normal Windows apps on your own machine for UI testing, quick automation, and visual checks. Everything runs locally over stdio MCP — no cloud relay, no screen streaming, no background recording.
+
+On compatible Win32 apps, it can even draw multi-stroke sketches in a background or covered window without moving your real cursor:
+
+<p align="center">
+  <img src="assets/sailboat-demo.png" width="520" alt="Sailboat sketched on a Win32 canvas using the independent pointer" />
+</p>
+
+## What it can do
+
+- **Read apps cheaply:** starts with a compact Windows UI Automation tree and only sends diffs (`updated` / `removed`) on subsequent actions. Screenshots are skipped unless you need pixels or the app has no usable accessibility controls.
+- **Capture one window at a time:** uses Windows Graphics Capture so covered windows still render cleanly, caches unchanged frames via SHA-256 (`unchanged_from`), and optionally runs local Windows OCR without re-running it on identical frames.
+- **Independent pointer by default:** sends Win32 mouse messages directly to compatible client areas (clicks, double/triple clicks, drags, scrolls, holds, and multi-stroke `draw` batches) with a click-through arrow overlay so you can see where it's acting while keeping your real mouse free.
+- **Shared Windows mouse when needed:** switch to `pointer_mode="system"` with `activate=true` for apps that only respond to physical input, Alt chords, title bars, or drags across controls.
+- **Guarded actions:** single-use `state_id` tokens (120 s TTL), foreground/PID/class/bounds checks, hit-testing, pixel-drift checks beneath clicks, password redaction, and a replaceable UIA worker subprocess so a frozen app can't lock up the server.
+- **Instant kill switch:** double-tap `Escape` (within 450 ms) or press `Ctrl+Alt+F12` at any time to pause input and release keys/buttons pressed by the server.
+
+## Requirements
+
+- Windows 10 or Windows 11 (x64) with an unlocked interactive desktop
+- Python 3.12 (managed automatically by [`uv`](https://docs.astral.sh/uv/))
+- Antigravity desktop app
+
+## Install
+
+Clone directly into Antigravity's global plugins folder and run the setup script:
+
+```powershell
+git clone https://github.com/Teja-ManiKumar/antigravity-computer-use.git "$env:USERPROFILE\.gemini\config\plugins\computer-use"
+Set-Location "$env:USERPROFILE\.gemini\config\plugins\computer-use"
+.\install.ps1
+```
+
+`install.ps1` syncs the locked Python environment with `uv` and writes a local `mcp_config.json` pointing to your installed path (it's gitignored so your username path never gets committed). If the plugin doesn't show up right away, refresh Plugins or restart Antigravity.
+
+If you prefer configuring it manually, run `uv sync --locked --python 3.12` inside `server/`, copy `mcp_config.example.json` to `mcp_config.json`, and replace `<PLUGIN_DIR>` with the full forward-slash path to this folder.
+
+## Quick examples
+
+Once enabled, just ask Antigravity naturally:
+
+- *"List my open apps and tell me what's currently focused."*
+- *"Open Calculator, calculate 7 + 5, and verify the display using compact text."*
+- *"Use your own pointer to sketch a sailboat on the blank canvas without moving my cursor."*
+- *"Take a screenshot of this window with local OCR and point out the Save button."*
+
+### How the guarded loop works
+
+1. `list_windows(query="...", compact=true)` picks one exact window handle (`hwnd`). Use `list_apps` + `launch_app` if it isn't running yet.
+2. `get_window_state(hwnd=...)` returns a single-use `state_id`, a compact control tree, focused/selected context, and optionally a window image (plus `ocr=true` if requested). Pass `activate=true` when you need keyboard, semantic UIA, or shared mouse input.
+3. `window_action(state_id=..., ...)` executes one action, waits briefly for the UI to settle, and returns the next state and observed changes.
+4. Keep checking the actual value, text, or image rather than assuming a click did what you meant.
+
+## Tools
+
+| Group | Tools |
+| --- | --- |
+| Discovery & windows | `desktop_status`, `list_apps`, `list_windows`, `launch_app`, `focus_window`, `manage_window` |
+| Guarded workflow (recommended) | `get_window_state`, `window_action` |
+| Detailed inspection | `screenshot`, `ui_tree`, `find_ui_elements`, `wait_for` |
+| Direct / legacy controls | `element_action`, `mouse_action`, `keyboard_type`, `keyboard_hotkey`, `clipboard`, `run_actions` |
+| Overlay & safety | `highlight`, `control_state` |
+
+See [`skills/computer-use/SKILL.md`](skills/computer-use/SKILL.md) for exact field details and [`rules/AGENTS.md`](rules/AGENTS.md) for the always-on operating rules.
+
+## Stopping, privacy, and limits
+
+- **Pause instantly:** double-tap `Escape` (within 450 ms) or press `Ctrl+Alt+F12`. The server releases its own held keys and buttons and blocks further actions until you ask it to resume (`control_state(action="resume")`).
+- **Audit log:** rolling JSONL log at `%LOCALAPPDATA%\antigravity-computer-use\actions.jsonl`. Entries omit typed text, clipboard contents, window titles, launch arguments, and key sequences.
+- **Passwords & prompts:** password control values are redacted (`[REDACTED_PASSWORD]`) and writes to password fields are refused. UAC, lock screens, DRM overlays, and elevated (Admin) windows are blocked by Windows UIPI as expected.
+- **Independent mouse compatibility:** classic Win32 controls and custom canvases work well; apps that read raw input or require real cursor state (some Chromium/Electron, WinUI 3, or game windows) need `pointer_mode="system"`. The plugin will never silently fall back to taking over your real mouse.
+- **Draw limits per batch:** up to 96 strokes, 4,096 vertices, 64,000 physical pixels of travel, and 12 s requested duration.
+
+## Running the checks
+
+From `server/` on an unlocked Windows desktop (after running `.\install.ps1`), run one script at a time. Most open a small disposable window; `verify_calculator.py` skips if Calculator is already open.
+
+```powershell
+.\.venv\Scripts\python.exe -B .\tests\verify_stdio.py
+.\.venv\Scripts\python.exe -B .\tests\verify_calculator.py --mouse
+.\.venv\Scripts\python.exe -B .\tests\verify_mouse.py
+.\.venv\Scripts\python.exe -B .\tests\verify_interrupt.py
+.\.venv\Scripts\python.exe -B .\tests\verify_ink.py
+.\.venv\Scripts\python.exe -B .\tests\verify_recovery.py
+```
+
+## Layout
+
+```text
+plugin.json               Plugin manifest
+mcp_config.example.json   Portable MCP config template
+install.ps1               One-command uv setup + local mcp_config.json writer
+rules/AGENTS.md           Always-on rules loaded while the plugin is active
+skills/computer-use/      Agent workflow skill
+assets/                   Logo and demo image
+server/                   Python stdio MCP server and local test suite
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

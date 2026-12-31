@@ -1,0 +1,431 @@
+"""One-use observations and guarded actions for the Antigravity MCP server."""
+from __future__ import annotations
+
+import hashlib
+import math
+import secrets
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from PIL import Image, ImageChops, ImageStat
+import win_core
+from window_capture import capture_window
+from pointer import Gesture, ACTIONS
+from window_pointer import WindowPointer, check_window
+
+
+@dataclass
+class Observation:
+    token: str
+    issued: float
+    window: dict
+    options: dict
+    elements: dict
+    focus: tuple
+    transform: dict | None
+    preview: Image.Image | None
+    tree: tuple
+    lines: dict
+    frame_key: tuple | None
+    ocr: dict | None
+
+
+def signature(items: dict) -> tuple:
+    return tuple(tuple(m.get(k) for k in ("type", "name", "automation_id", "value", "focused",
+                                          "selected", "enabled")) for m in items.values())
+
+
+def _preview(img):
+    # No image files. Keep only a bounded grayscale reference for drift checks.
+    img = img.convert("L")
+    img.thumbnail((1024, 1024), Image.Resampling.BILINEAR)
+    return img
+
+
+def _same_window(win, original):
+    return all(win[k] == original[k] for k in ("hwnd", "pid", "class_name", "bounds", "title"))
+
+
+def _changed(delta):
+    if ImageStat.Stat(delta).mean[0] <= 12:
+        return False
+    # Ignore a thin blinking insertion caret, not general changes under the press.
+    box = delta.point(lambda v: 255 if v > 24 else 0).getbbox()
+    return not (box and box[2] - box[0] <= 2 and box[3] - box[1] >= 8)
+
+
+def _stable_control(reference, first, second, point):
+    """Keep a stationary, distinctive control usable over a moving background."""
+    x, y = point
+    if min(x, y, reference.width - x - 1, reference.height - y - 1) < 5:
+        return False
+    center = (x-5, y-5, x+6, y+6)
+    low, high = reference.crop(center).getextrema()
+    if high - low < 64:
+        return False
+    old = ImageChops.difference(reference, first)
+    new = ImageChops.difference(reference, second)
+    if max(d.crop(center).getextrema()[1] for d in (old, new)) > 12:
+        return False
+    motion = ImageChops.difference(first, second)
+    stationary = motion.point(lambda value: 255 if value <= 12 else 0)
+    fraction = stationary.histogram()[255] / (reference.width * reference.height)
+    # Require both real motion outside the click and substantial stationary evidence.
+    if not .20 <= fraction <= .85:
+        return False
+    return ImageChops.multiply(new, stationary).getextrema()[1] <= 24
+
+
+def _settle_ms(win, gesture):
+    cls = win["class_name"].lower()
+    if cls.startswith(("chrome_widgetwin", "mozillawindow", "applicationframewindow",
+                       "windows.ui.", "winuidesktop", "cascadia_hosting")):
+        return 100
+    if gesture and gesture.kind == "move":
+        return 24
+    return 34 if gesture else 55
+
+
+class WindowSession:
+    def __init__(self, screen, uia, safety, overlay):
+        self.screen = screen
+        self.uia = uia
+        self.safety = safety
+        self.overlay = overlay
+        self.last: Observation | None = None
+        self.local_pointer = None
+
+    def discard(self):
+        self.last = None
+
+    def observe(self, hwnd: int, previous: Observation | None = None, **options):
+        cached = previous or self.last
+        self.discard()
+        self.screen.invalidate()
+        options.setdefault("pointer_mode", "independent")
+        if not options["include_text"] and options["include_screenshot"] is False:
+            raise ValueError("Request accessibility text, a screenshot, or both.")
+        if options["ocr"] and options["include_screenshot"] is False:
+            raise ValueError("OCR requires include_screenshot=true.")
+        started = time.monotonic()
+        win = win_core.resolve_window(hwnd=hwnd)
+        if not win["is_visible"] or win["is_minimized"] or win["is_cloaked"]:
+            raise ValueError("Restore the window first.")
+        if win_core.user32.GetAncestor(hwnd, 2) != hwnd:
+            raise ValueError("Select a top-level window from list_windows.")
+        data: dict[str, Any] = {"window": {k: win[k] for k in
+            ("hwnd", "title", "pid", "process", "is_foreground", "enabled", "elevated")}}
+        data["pointer_mode"] = options["pointer_mode"]
+        if self.local_pointer and _same_window(win, self.local_pointer[0]) and data["pointer_mode"] == "independent":
+            data["pointer_screen"] = list(self.local_pointer[1])
+        else:
+            self.local_pointer = None
+        lines = {}
+        ocr = None
+        image = preview = tf = frame_key = None
+        document_info = ()
+        elements, focus = {}, ()
+        if options["include_text"]:
+            try:
+                snap = self.uia.snapshot_tree(hwnd, max_depth=options["max_depth"],
+                                              max_elements=options["max_elements"],
+                                              previous_ids=set(previous.elements) if previous else set())
+                elements = {item["id"]: item for item in snap.pop("elements")}
+                if snap["focused_element"] and win["is_foreground"]:
+                    focus = self.uia.observed_token(snap["focused_element"])
+                lines = dict(zip(elements, snap["tree"].split("\n")))
+                snap.pop("hwnd")
+                if previous and previous.lines and lines:
+                    edits = [line for eid, line in lines.items() if previous.lines.get(eid) != line]
+                    removed = [eid for eid in previous.lines if eid not in lines]
+                    if len(edits) + len(removed) < len(lines) * .7:
+                        snap.pop("tree")
+                        snap["updated"] = "\n".join(edits)
+                        snap["removed"] = removed
+                if not snap["selected_elements"]:
+                    snap.pop("selected_elements")
+                document_info = (snap.get("document_text"), snap.get("selected_text"))
+                if previous and previous.tree[1] == document_info and "updated" in snap:
+                    snap.pop("document_text", None)
+                    snap.pop("selected_text", None)
+                if snap.get("document_text") == elements.get(snap["focused_element"], {}).get("value"):
+                    snap.pop("document_text", None)
+                data["accessibility"] = snap
+            except Exception as exc:
+                if options["include_screenshot"] is False:
+                    raise
+                elements, lines, focus = {}, {}, ()
+                data["accessibility_error"] = str(exc)
+        need_image = options["include_screenshot"]
+        if need_image is None:
+            need_image = options["ocr"] or not any(
+                m["type"] not in ("Window", "TitleBar", "Pane") and
+                m["name"].lower() not in ("system", "minimize", "maximize", "restore", "close")
+                for m in elements.values())
+        if need_image:
+            try:
+                prior = None
+                if (options["ocr"] and cached and cached.ocr and "error" not in cached.ocr
+                        and cached.frame_key and _same_window(win, cached.window)):
+                    prior = cached.frame_key[2:]
+                img, box, ocr = capture_window(win, options["ocr"], prior)
+                digest = img.info.get("digest") or hashlib.sha256(img.tobytes()).digest()
+                frame_key = (box["left"], box["top"], img.size, digest)
+                if prior == frame_key[2:]:
+                    ocr = cached.ocr
+                    data["ocr_reused"] = True
+                if previous and previous.transform and previous.frame_key == frame_key and options["compact_images"]:
+                    prev = previous.transform
+                    preview = previous.preview
+                    tf = dict(prev, id=secrets.token_urlsafe(9), cursor_screen=list(win_core.get_cursor_pos()),
+                              unchanged_from=prev.get("unchanged_from", prev["id"]))
+                else:
+                    preview = _preview(img)
+                    raw, fmt, tf = self.screen.encode(img, box["left"], box["top"],
+                            max_dim=min(2560, max(320, options["max_dim"])), window=win, remember=False)
+                    image = (raw, fmt)
+                data["screenshot"] = tf
+                if ocr is not None and image:
+                    # Store native coordinates in the cache. Reproject for each requested resolution.
+                    projected = [dict(line) for line in ocr.get("lines", [])]
+                    for line in projected:
+                        for axis, size in (("x", "width"), ("y", "height")):
+                            line[axis] = int(line[axis] * tf["img_" + size] / tf["src_" + size])
+                    data["ocr"] = dict(ocr, lines=projected)
+            except Exception as exc:
+                if not data.get("accessibility"):
+                    raise
+                data["capture_error"] = str(exc) or type(exc).__name__
+        current = win_core.resolve_window(hwnd=hwnd)
+        if not _same_window(current, win) or current["is_foreground"] != win["is_foreground"]:
+            raise RuntimeError("Window changed during observation. Observe again.")
+        self.last = Observation(secrets.token_urlsafe(12), time.monotonic(), win, options,
+                                elements, focus, tf, preview, (signature(elements), document_info), lines, frame_key, ocr)
+        data.update(state_id=self.last.token, expires_in_s=120,
+                    elapsed_ms=round((time.monotonic()-started)*1000))
+        return data, image
+
+    def _check(self, obs, independent=False):
+        self.safety.check()
+        win = obs.window
+        if independent:
+            check_window(win)
+            if win["is_foreground"] and win_core.user32.GetForegroundWindow() != win["hwnd"]:
+                raise RuntimeError("Target no longer active. Observe again before background input.")
+        else:
+            win_core.check_target(win["hwnd"], win["pid"])
+        if win_core.get_window_bounds(win["hwnd"]) != win["bounds"]:
+            raise ValueError("Target moved or resized. Observe again.")
+
+    def _check_pixels(self, obs, paths):
+        tf = obs.transform
+        earlier = None
+        for attempt in range(2):
+            img, box, _ = capture_window(obs.window)
+            if (box["left"], box["top"], *img.size) != (
+                    tf["origin_x"], tf["origin_y"], tf["src_width"], tf["src_height"]):
+                raise ValueError("Window frame changed. Observe again.")
+            new = _preview(img)
+            if not obs.preview or new.size != obs.preview.size:
+                raise ValueError("Window image size changed. Observe again.")
+            for px, py in {p for points in paths for p in (points[0], points[-1])}:
+                ix = int((px - box["left"]) * new.width / img.width)
+                iy = int((py - box["top"]) * new.height / img.height)
+                crop = (max(0, ix-18), max(0, iy-14), min(new.width, ix+19), min(new.height, iy+15))
+                current = new.crop(crop)
+                reference = obs.preview.crop(crop)
+                if _changed(ImageChops.difference(current, reference)):
+                    if earlier is not None and _stable_control(reference, earlier.crop(crop), current,
+                                                                (ix-crop[0], iy-crop[1])):
+                        continue
+                    break
+            else:
+                return
+            if not attempt:
+                earlier = new
+                self.safety.check()
+                time.sleep(.045)
+        raise ValueError("Content at this point changed. Observe again or target an accessible element.")
+
+    def _dispatch(self, obs, gesture, paths, via):
+        win = obs.window
+        independent = obs.options["pointer_mode"] == "independent"
+        local = WindowPointer(win, lambda: self._check(obs, True), self.overlay) if independent else None
+        def guard(point):
+            self._check(obs)
+            win_core.check_target(win["hwnd"], win["pid"], point)
+
+        # Reject invalid batches before the first press. Keep each stroke on its starting control.
+        targets = []
+        for points in paths:
+            target = None
+            for p in points:
+                if local:
+                    self.safety.check()
+                    child = local.target(p)
+                    if target is not None and target != child:
+                        raise ValueError("Independent drag must stay within one control.")
+                    target = child
+                else:
+                    guard(p)
+            targets.append(target)
+        if via == "image" and gesture.kind != "move":
+            self._check_pixels(obs, paths)
+        for points, target in zip(paths, targets):
+            if local:
+                previous = self.local_pointer
+                self.local_pointer = None
+                local.perform(gesture, points, target, previous[1] if previous and previous[2] == target else None)
+                self.local_pointer = win, points[-1], target
+            else:
+                gesture.perform(points, guard)
+        end = paths[-1][-1]
+        if not local:
+            self.overlay.flash_point(*end, label=gesture.kind, duration_ms=280)
+        result = {"action": gesture.kind, "via": "mouse" if via == "element" else via,
+                  "cursor": list(end if local else win_core.get_cursor_pos())}
+        if local:
+            result["delivery"] = "window_messages"
+        if gesture.kind == "draw":
+            result["strokes"] = len(paths)
+        return result
+
+    def _pointer(self, obs, gesture, screenshot_id, x, y, x2, y2, path, strokes):
+        tf = obs.transform
+        if not tf or not screenshot_id or tf["id"] != screenshot_id:
+            raise ValueError("Provide the screenshot_id from this state.")
+        if gesture.kind == "draw":
+            if any(v is not None for v in (x, y, x2, y2, path)):
+                raise ValueError("Use strokes alone with draw.")
+            if (not strokes or len(strokes) > 96 or sum(map(len, strokes)) > 4096
+                    or any(len(line) < 2 or any(len(p) != 2 for p in line) for line in strokes)):
+                raise ValueError("Use 1–96 strokes, each with at least two [x,y] pairs, up to 4096 points.")
+            paths = [[self.screen.project(tf, *p) for p in line] for line in strokes]
+            length = sum(math.dist(a, b) for line in paths for a, b in zip(line, line[1:]))
+            if length > 64000 or gesture.duration_ms * len(paths) > 12000:
+                raise ValueError("Split long drawings into smaller batches.")
+            return self._dispatch(obs, gesture, paths, "image")
+        if x is None or y is None:
+            raise ValueError("Use image pixels x and y.")
+        points = [self.screen.project(tf, x, y)]
+        if gesture.kind == "drag":
+            if x2 is None or y2 is None:
+                raise ValueError("Drag requires x2 and y2.")
+            if path:
+                if len(path) > 128 or any(len(pair) != 2 for pair in path):
+                    raise ValueError("Use up to 128 intermediate [x,y] waypoints.")
+                points.extend(self.screen.project(tf, *pair) for pair in path)
+            points.append(self.screen.project(tf, x2, y2))
+        elif x2 is not None or y2 is not None or path:
+            raise ValueError("Only drag takes x2, y2 and path.")
+        return self._dispatch(obs, gesture, [points], "image")
+
+    def act(self, *, state_id, action, element_id, screenshot_id, x, y, x2, y2, button, dx, dy,
+            duration_ms, text, keys, settle_ms, modifiers, click_count, scroll_x, scroll_y, path,
+            strokes=None, pointer_mode=None, compact_images=None):
+        self.safety.check()
+        obs = self.last
+        if not obs or state_id != obs.token or time.monotonic() - obs.issued > 120:
+            raise ValueError("Stale or expired state_id. Call get_window_state again.")
+        self.discard()  # A failed attempt can also change focus or UI.
+        win = obs.window
+        action = action.strip().lower()
+        if pointer_mode is not None:
+            if pointer_mode not in ("independent", "system") or action not in ACTIONS:
+                raise ValueError("Choose independent or system mode for a pointer action.")
+            obs.options["pointer_mode"] = pointer_mode
+        if compact_images is not None:
+            obs.options["compact_images"] = compact_images
+        if (strokes is not None) != (action == "draw"):
+            raise ValueError("Only draw requires strokes.")
+        independent = action in ACTIONS and obs.options["pointer_mode"] == "independent"
+        if not independent and not win["is_foreground"]:
+            raise ValueError("Target was in background. Call focus_window then get_window_state.")
+        if win["elevated"] and not win_core.is_self_elevated():
+            raise PermissionError("Cannot control an elevated window from this server.")
+        if not _same_window(win_core.resolve_window(hwnd=win["hwnd"]), win):
+            raise ValueError("Target changed since observation. Observe again.")
+        self._check(obs, independent)
+        pointing = any(v is not None for v in (screenshot_id, x, y, x2, y2, path))
+        if (action in ("type", "set_value")) != (text is not None):
+            raise ValueError("Only type and set_value require text.")
+        if (action == "hotkey") != (keys is not None):
+            raise ValueError("Only hotkey requires keys.")
+        gesture = None
+        if action in ACTIONS:
+            gesture = Gesture.parse(action, button, click_count, modifiers, dx, dy, scroll_x, scroll_y, duration_ms)
+        elif button != "left" or dx or dy or modifiers or scroll_x or scroll_y or click_count != 1:
+            raise ValueError("Mouse arguments require a pointer action.")
+        if element_id is not None and action != "type":
+            if pointing or action not in (ACTIONS - {"drag","draw"}) | {
+                    "invoke", "toggle", "select", "expand", "collapse", "set_value", "focus", "scroll_into_view"}:
+                raise ValueError("Choose one element action without image coordinates.")
+            eid = element_id.lstrip("#")
+            if eid not in obs.elements:
+                raise ValueError("Element does not belong to this observation.")
+            rect = obs.elements[eid]["rect"]
+            if gesture:
+                rect = self.uia.act(eid, action, strict=True, point_only=True,
+                                    abort_check=lambda: self._check(obs, independent))
+                result = self._dispatch(obs, gesture, [[(rect["cx"], rect["cy"])]], "element")
+                result["element_id"] = eid
+            else:
+                result = self.uia.act(eid, action, text=text, strict=True, abort_check=lambda: self._check(obs))
+            if rect and not gesture:
+                self.overlay.flash_rect(rect["left"], rect["top"], rect["width"], rect["height"],
+                                        label=f"{action} #{eid}", duration_ms=340)
+        elif action in ("type", "hotkey") and not pointing:
+            focused = next((m for m in obs.elements.values() if m.get("focused")), None)
+            if not obs.focus or not focused or focused["is_password"]:
+                raise ValueError("First observe an unprotected focused control with include_text=true.")
+            def check_focus():
+                self._check(obs)
+                if self.uia.focus_token(win["hwnd"]) != obs.focus:
+                    raise ValueError("Focused control changed. Observe again.")
+                self._check(obs)
+            check_focus()
+            if action == "type":
+                if element_id is not None and element_id.lstrip("#") != focused["id"]:
+                    raise ValueError("Provide the current focused_element ID.")
+                if not focused["enabled"] or (focused["type"] not in ("Edit", "Document", "ComboBox")
+                        and not (element_id and focused["type"] in ("Custom", "Pane", "Text", "Group"))):
+                    raise ValueError("Focus an editor. For a custom input surface pass its focused_element ID.")
+                if not text or any(ord(ch) < 32 for ch in text):
+                    raise ValueError("Use literal text. Send Enter, Tab and other controls as separate hotkeys.")
+                count = win_core.type_unicode_text(text, abort_check=check_focus, chunk_size=24)
+                result = {"action": action, "chars": count}
+            else:
+                if not keys or len(keys) > 6:
+                    raise ValueError("Use one key or a chord of up to six keys.")
+                win_core.press_hotkey(keys, on_self_esc=self.safety.mark_self_esc, abort_check=check_focus)
+                result = {"action": action}
+        elif gesture:
+            result = self._pointer(obs, gesture, screenshot_id, x, y, x2, y2, path, strokes)
+        else:
+            raise ValueError("Unsupported action or incompatible target. Observe again.")
+        self.safety.log("window_action", {"op": action, "hwnd": win["hwnd"]})
+        if settle_ms is None:
+            settle_ms = _settle_ms(win, gesture)
+        time.sleep(min(1, max(0, settle_ms / 1000)))
+        self.safety.check()
+        try:
+            current = win_core.resolve_window(hwnd=win["hwnd"])
+            if current["pid"] != win["pid"] or current["class_name"] != win["class_name"]:
+                raise RuntimeError("Window identity changed.")
+            data, image = self.observe(win["hwnd"], previous=obs, **obs.options)
+        except Exception as exc:
+            self.discard()
+            return {"result": result, "verified": False, "refresh_error": str(exc),
+                    "next": "Input dispatched. Inspect windows before retrying."}, None
+        self.safety.check()
+        data["result"] = result
+        data["changes"] = {
+            "title": win["title"] != self.last.window["title"],
+            "foreground": self.last.window["is_foreground"] != win["is_foreground"],
+            "accessibility": self.last.tree != obs.tree if obs.elements and self.last.elements else None,
+            "pixels": None,
+        }
+        if obs.frame_key and self.last.frame_key:
+            data["changes"]["pixels"] = obs.frame_key != self.last.frame_key
+        return data, image
