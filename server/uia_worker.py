@@ -12,7 +12,7 @@ import time
 
 import win_core
 
-METHODS = {"snapshot_tree", "get_element_meta", "find_elements", "act", "focus_token", "observed_token"}
+METHODS = {"snapshot_tree", "get_element_meta", "find_elements", "act", "focus_token", "observed_token", "filename_matches"}
 
 
 def _worker(parent_pid, first_id):
@@ -153,6 +153,9 @@ class UIAWorker:
     def find_elements(self, *args, **options):
         return self._call("find_elements", *args, **options)
 
+    def filename_matches(self, hwnd, rid, text):
+        return self._call("filename_matches", hwnd, rid, text)
+
     def observed_token(self, eid):
         return tuple(self._call("observed_token", eid))
 
@@ -161,6 +164,29 @@ class UIAWorker:
 
     def act(self, element_id, action, text=None, clear=True, abort_check=None, **options):
         result = self._call("act", element_id, action, text=text, abort_check=abort_check, **options)
+        if "_filename" in result:
+            hwnd, pid, rid = result["_filename"]
+
+            def check_edit():
+                if abort_check:
+                    abort_check()
+                win_core.check_target(hwnd, pid)
+                if self.focus_token(hwnd) != tuple(rid):
+                    raise ValueError("Filename focus changed. Inspect the dialog without submitting.")
+                win_core.check_target(hwnd, pid)
+                if abort_check:
+                    abort_check()
+
+            win_core.press_hotkey(["ctrl", "a"], abort_check=check_edit)
+            count = win_core.type_unicode_text(text, abort_check=check_edit, chunk_size=24)
+            # Wait for the edit to process real key events and autocomplete.
+            for _ in range(8):
+                time.sleep(.045)
+                check_edit()
+                if self.filename_matches(hwnd, rid, text):
+                    return {"element_id":element_id, "action":"set_value", "via":"focused_unicode",
+                            "chars":count, "filename_verified":True, "submitted":False}
+            raise RuntimeError("Filename readback mismatch. Do not submit. Inspect the edit and directory.")
         if "_physical" not in result:
             return result
         # Keep all physical key and button lifetimes under the MCP server's stop latch.

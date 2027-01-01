@@ -118,7 +118,23 @@ class ScreenEngine:
                     int((int(dy)+.5)*tf["img_height"]/tf["src_height"]))
         return None
 
-    def zoom(self, screenshot_id, region, grid, show_cursor):
+    @staticmethod
+    def root_point(tf, x, y):
+        position = ScreenEngine.project(tf.get("root",tf),x,y)
+        local = ScreenEngine.image_point(tf,*position)
+        if local is None:
+            raise ValueError("Point outside the current crop. Use zoom(space='root') or observe the whole window.")
+        return local if "root" in tf else (x,y)
+
+    @staticmethod
+    def root_box(root, area):
+        x,y,w,h = area
+        a,b = x-root["origin_x"],y-root["origin_y"]
+        sx,sy = root["img_width"]/root["src_width"],root["img_height"]/root["src_height"]
+        l,t = math.floor(a*sx),math.floor(b*sy)
+        return [l,t,math.ceil((a+w)*sx)-l,math.ceil((b+h)*sy)-t]
+
+    def zoom(self, screenshot_id, region, grid, show_cursor, grid_space="screen"):
         tf = self.last_transform()
         if not tf or screenshot_id != tf["id"]:
             raise ValueError("Stale screenshot_id. Capture again.")
@@ -132,9 +148,14 @@ class ScreenEngine:
                 raise ValueError("Window changed. Observe again.")
             img,box,_ = capture_window(win)
             img,box = self.native_crop(img,box,crop)
-            return self.encode(img,*crop[:2],max_dim=0,grid=grid,show_cursor=show_cursor,window=win)
-        return self.capture(region=dict(zip(("left","top","width","height"),crop)),
-                            max_dim=0, grid=grid, show_cursor=show_cursor)
+            raw,fmt,new = self.encode(img,*crop[:2],max_dim=0,grid=grid,show_cursor=show_cursor,window=win,grid_space=grid_space)
+        else:
+            raw,fmt,new = self.capture(region=dict(zip(("left","top","width","height"),crop)),
+                                       max_dim=0,grid=grid,show_cursor=show_cursor,grid_space=grid_space)
+        new["root"] = tf.get("root") or {k:tf[k] for k in
+            ("id","origin_x","origin_y","src_width","src_height","img_width","img_height")}
+        new["parent_bbox_in_root"] = self.root_box(new["root"],crop) if "root" in tf else region
+        return raw,fmt,new
 
     def capture(
         self,
@@ -147,6 +168,7 @@ class ScreenEngine:
         grid: bool = False,
         grid_step: int = 200,
         save_path: str | None = None,
+        grid_space: str = "screen",
     ) -> tuple[bytes, str, dict[str, Any]]:
         if region is not None and monitor_index is not None:
             raise ValueError("Choose a region or monitor, not both.")
@@ -182,41 +204,44 @@ class ScreenEngine:
             shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
-        return self.encode(img, left, top, max_dim, fmt, quality, show_cursor, grid, grid_step, save_path)
+        return self.encode(img, left, top, max_dim, fmt, quality, show_cursor, grid, grid_step, save_path, grid_space=grid_space)
 
     def encode(self, img: Image.Image, left: int, top: int, max_dim: int = 1600, fmt: str = "png",
                quality: int = 85, show_cursor: bool = False, grid: bool = False,
                grid_step: int = 200, save_path: str | None = None,
-               window: dict | None = None, remember: bool = True) -> tuple[bytes, str, dict]:
+               window: dict | None = None, remember: bool = True, grid_space="screen", encode_pixels=True) -> tuple[bytes, str, dict]:
         cursor_x, cursor_y = get_cursor_pos()
         src_w, src_h = img.size
         scale = 1.0
+        img_w,img_h = src_w,src_h
         if max_dim and max_dim > 0 and max(src_w, src_h) > max_dim:
             scale = max_dim / float(max(src_w, src_h))
             new_w = max(1, int(round(src_w * scale)))
             new_h = max(1, int(round(src_h * scale)))
-            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            img_w,img_h = new_w,new_h
+            if encode_pixels:
+                img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
-        img_w, img_h = img.size
-        draw = ImageDraw.Draw(img, "RGBA")
-
-        if grid:
+        if encode_pixels and (grid or show_cursor):
+            draw = ImageDraw.Draw(img, "RGBA")
+        if encode_pixels and grid:
             step = max(50, int(grid_step))
             font = _load_font(12)
-            first_x = ((left // step) + 1) * step if left % step else left
-            for sx in range(first_x, left + src_w, step):
-                ix = int((sx - left + .5) * img_w / src_w)
+            gx,gy,gw,gh = (0,0,img_w,img_h) if grid_space == "image" else (left,top,src_w,src_h)
+            first_x = -(-gx//step)*step
+            for sx in range(first_x, gx + gw, step):
+                ix = int((sx - gx + .5) * img_w / gw)
                 draw.line([(ix, 0), (ix, img_h)], fill=(0, 180, 255, 85), width=1)
                 draw.rectangle([ix + 1, 1, ix + 44, 16], fill=(0, 0, 0, 155))
                 draw.text((ix + 3, 2), str(sx), fill=(255, 255, 255, 240), font=font)
-            first_y = ((top // step) + 1) * step if top % step else top
-            for sy in range(first_y, top + src_h, step):
-                iy = int((sy - top + .5) * img_h / src_h)
+            first_y = -(-gy//step)*step
+            for sy in range(first_y, gy + gh, step):
+                iy = int((sy - gy + .5) * img_h / gh)
                 draw.line([(0, iy), (img_w, iy)], fill=(0, 180, 255, 85), width=1)
                 draw.rectangle([1, iy + 1, 44, iy + 16], fill=(0, 0, 0, 155))
                 draw.text((3, iy + 2), str(sy), fill=(255, 255, 255, 240), font=font)
 
-        if show_cursor and left <= cursor_x < left + src_w and top <= cursor_y < top + src_h:
+        if encode_pixels and show_cursor and left <= cursor_x < left + src_w and top <= cursor_y < top + src_h:
             cx = int((cursor_x - left + .5) * img_w / src_w)
             cy = int((cursor_y - top + .5) * img_h / src_h)
             draw.ellipse([cx - 8, cy - 8, cx + 8, cy + 8], outline=(255, 60, 60, 235), width=2)
@@ -224,7 +249,11 @@ class ScreenEngine:
             draw.line([(cx, cy - 12), (cx, cy + 12)], fill=(255, 60, 60, 235), width=1)
 
         out_fmt = (fmt or "png").strip().lower()
-        if out_fmt in ("jpg", "jpeg"):
+        if not encode_pixels:
+            if save_path:
+                raise ValueError("Export requires pixel encoding.")
+            raw_bytes = b""
+        elif out_fmt in ("jpg", "jpeg"):
             out_fmt = "jpeg"
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=max(30, min(95, int(quality))), optimize=True)
@@ -232,7 +261,8 @@ class ScreenEngine:
             out_fmt = "png"
             buf = io.BytesIO()
             img.save(buf, format="PNG", compress_level=3)
-        raw_bytes = buf.getvalue()
+        if encode_pixels:
+            raw_bytes = buf.getvalue()
 
         saved = None
         if save_path:
@@ -259,6 +289,8 @@ class ScreenEngine:
             "cursor_screen": [cursor_x, cursor_y],
             "save_path": saved,
         }
+        if grid:
+            transform["grid_space"] = grid_space
         monitors = list_monitors()
         transform["layout"] = self.layout_key(monitors)
         if window:

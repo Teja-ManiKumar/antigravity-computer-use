@@ -35,14 +35,17 @@ async def _ocr(bitmap: SoftwareBitmap) -> dict:
     result = await engine.recognize_async(bitmap)
     lines = []
     for line in result.lines:
-        boxes = [w.bounding_rect for w in line.words]
+        words = list(line.words)
+        boxes = [w.bounding_rect for w in words]
         if not boxes:
             continue
         left, top = min(b.x for b in boxes), min(b.y for b in boxes)
         right = max(b.x + b.width for b in boxes)
         bottom = max(b.y + b.height for b in boxes)
         lines.append({"text": line.text[:240], "x": int((left+right)/2), "y": int((top+bottom)/2),
-                      "box": (left, top, right, bottom)})
+                      "box": (left, top, right, bottom),
+                      "words": [(word.text, (b.x,b.y,b.x+b.width,b.y+b.height))
+                                for word,b in zip(words[:100],boxes)]})
         if len(lines) >= 100:
             break
     return {"language": engine.recognizer_language.language_tag, "lines": lines,

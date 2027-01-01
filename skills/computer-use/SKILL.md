@@ -30,9 +30,27 @@ On reason="human_intervention", stop immediately. Tell the user that you yielded
 
 Use the smallest useful view. For visual inspection use get_window_state with view="scout" (800 px maximum) or "focus" (up to 4096 px). Add grounding=true for UIA centers. Add ocr=true for recognized text and secondary candidates. Confidence is a heuristic. A label can be static. Confirm what a control does before using it.
 
-Use zoom with the current state_id, screenshot_id and region=[left,top,width,height] in the returned image. Inspect the new native crop. Its (0,0) is the top left. Pass the crop IDs to window_action. To exit a crop, request a fresh window state. coord_space="normalized" maps each axis from 0 to 1 across the current image. Grid labels are physical screen coordinates. Never copy grid labels into image x,y.
+Use zoom with the current state_id, screenshot_id and region=[left,top,width,height] in the returned image. Inspect the new native crop. Its (0,0) is the top left. Pass the crop IDs to window_action. To exit a crop, request a fresh window state. coord_space="normalized" maps each axis from 0 to 1 across the current image. Grid labels default to screen pixels. Use grid_space="image" to read image coordinates.
 
 For multi-monitor orientation use desktop_status, then screenshot(view="scout",monitor_index=...) when relevant. Omit monitor_index for the entire virtual desktop only when needed. A legacy screenshot zoom takes only screenshot_id and region. Select a window for guarded control. list_windows(shell=true,compact=true) discovers visible shell surfaces. The tray entry uses the taskbar HWND and gives the child region separately. Never assume a particular shell layout.
+
+## File dialogs and close
+
+Inspect get_window_state(hwnd=dialog, activate=true, include_text=true, max_depth=12, max_elements=400). Verify the process, parent and operation. For a standard English dialog, use file_dialog_save(state_id=latest, path=absolute_path) or file_dialog_open. Both type into a verified filename edit and stage by default. Read verified_edit_path, directory and file type. An authorized submit=true repeats validation. Use an explicit extension for Save. No automatic overwrite. If an existing destination is reported, choose a new name or yield. A set_value(text=...) or set_value(value=...) action on the recognized filename Edit uses keyboard entry and reports filename_verified. No helper proves a file was written by the application.
+
+On modal_or_disabled, follow child_modal_hwnd into a fresh get_window_state. Keep the main HWND pinned. A nested standard prompt may require human review even if localized. For an intentional closing action set expect_close=true. For a direct WM_CLOSE use action="close", wait_exit_ms=1500. Inspect closed, exited and child_modal_hwnd separately. Never force an exit.
+
+## OCR menus and fast observations
+
+For an ImGui canvas use get_window_state(hwnd=target, include_text=false, ocr=true, view="focus", include_image=false). Confirm the menu with ocr_find(state_id=latest,text="View"). Its current image centers are zero-based. For duplicates use region=[x,y,w,h] or inspect match_index. Exact case-insensitive word spans are the default. Use offset_x or offset_y only when the nearby target is verified. hover_text and click_text use text, without x,y. One window_batch can use [{"action":"click_text","text":"View"},{"action":"wait_for_text","text":"Show Vortex Wake Lines","timeout_ms":2000},{"action":"click_text","text":"Show Vortex Wake Lines","settle_ms":250}]. Confirm actual effects separately. A separate menu HWND needs its own observation.
+
+On delivery_warning inspect actual effects. Apps may poll the real pointer. Never infer a missed click from unchanged pixels alone. When shared input is authorized, use pointer_mode="system", activate=true and opt in to restore_cursor=true on a short pointer action. Restoration follows successful input and yields to human intervention. Never switch automatically.
+
+Use wait_stable_ms=800 for a static GPU panel. A timeout stops the batch. For a known stationary menu label with a delayed highlight, ignore_hover_change=true only tolerates a small repeatable tint. A different label still requires reobservation. Use input_kind="shortcut" on a foreground hotkey, for example keys=["f2"] or ["ctrl","s"]. It checks live focus without crawling a tree. Text still needs include_text=true and verified editable focus.
+
+For a panel click, use observe_region=[x,y,width,height] or changed_region_crop=true. Inspect changes.changed_bbox and image_region. The image_region offset is relative to the current screenshot. Add it to local panel coordinates before acting. An ordinary zoom supplies parent_bbox_in_root and supports coord_space="root" inside the crop. Use save_to with a new absolute local PNG and include_image=false to export without paying for image delivery. A capture_burst grid is only for inspection.
+
+Filter list_windows by process, exclude_process or pid. launch_app supports executable-only env and detach. With return_state=true verify the PID match. A forwarded launch can return only a window candidate. Do not relaunch to recover a missing observation.
 
 ## Design and viewport work
 
@@ -68,6 +86,6 @@ Use session_info to recover the current state reference and recent window handle
 
 ## Recovery and limits
 
-On focus_changed, foreground_changed, modal_or_disabled, moved_or_resized or mapping_changed, read reason and next. Inspect dialog_hwnd if present. Confirm the intended target, return to main_hwnd when appropriate and get a fresh state. Never reuse coordinates from before the interruption. A state is single-use, lasts up to 120 seconds, and is replaced by re-observation. Do not mix it with legacy tools. If input or refresh fails, inspect the current state before retrying. A refresh_error may mean input already succeeded. Avoid double submission. On a pause, stop until the user explicitly requests resumption.
+On focus_changed, foreground_changed, modal_or_disabled, moved_or_resized or mapping_changed, read reason and next. Inspect dialog_hwnd if present. Confirm the intended target, return to main_hwnd when appropriate and get a fresh state. Never reuse coordinates from before the interruption. A state is single-use, lasts 120 seconds by default (ttl_s 1–300), and is replaced by re-observation. Do not mix it with legacy tools. If input or refresh fails, inspect the current state before retrying. A refresh_error may mean input already succeeded. Avoid double submission. On a pause, stop until the user explicitly requests resumption.
 
 Legacy ui_tree, find_ui_elements, element_action, mouse_action, keyboard_type, keyboard_hotkey, clipboard, wait_for and run_actions remain available. Use window_batch for new workflows. Keep run_actions for existing shared-input integrations. Set include_screenshot=false for text-only work. Raw screen input shares the user's pointer and has fewer safeguards. The legacy sensitive flag suppresses automatic typing screenshots. It cannot hide content from the model or from a later screenshot.

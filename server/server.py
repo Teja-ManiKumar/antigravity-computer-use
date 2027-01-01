@@ -13,6 +13,9 @@ from mcp.types import ImageContent, TextContent
 
 import win_core
 import catalog
+import dialogs
+import labels
+from delivery import Output
 from window_capture import capture_window, close_capture
 from window_session import WindowSession
 from window_flow import WindowFlow
@@ -65,6 +68,7 @@ def _capture_result(
     grid_step: int = 200,
     save_path: str | None = None,
     extra: dict[str, Any] | None = None,
+    output=None, grid_space="screen",
 ) -> list[TextContent | ImageContent]:
     raw, out_fmt, tf = screen.capture(
         region=region,
@@ -75,11 +79,11 @@ def _capture_result(
         show_cursor=show_cursor,
         grid=grid,
         grid_step=grid_step,
-        save_path=save_path,
+        save_path=save_path, grid_space=grid_space,
     )
     meta = dict(extra or {})
     meta["screenshot"] = tf
-    return [TextContent(type="text", text=_json(meta)), _image_content(raw, out_fmt)]
+    return _response(meta, (raw, out_fmt), output)
 
 
 def _maybe_shot(
@@ -99,7 +103,9 @@ def _maybe_shot(
     return _capture_result(max_dim=1400, extra=extra)
 
 
-def _response(data, image):
+def _response(data, image, output=None):
+    if output:
+        data,image = output.deliver(data, image, session)
     session.remember(data)
     result = [TextContent(type="text", text=_json(data))]
     if image:
@@ -118,10 +124,10 @@ def _shared_call(operation, *args, **options):
         return _response(stop.report(), None)
 
 
-def _window_image(win, extra, **options):
+def _window_image(win, extra, output=None, **options):
     img, box, _ = capture_window(win)
     raw, fmt, tf = screen.encode(img, box["left"], box["top"], window=win, **options)
-    return _response({**(extra or {}), "screenshot": tf}, (raw, fmt))
+    return _response({**(extra or {}), "screenshot": tf}, (raw, fmt), output)
 
 
 @mcp.tool(structured_output=False)
@@ -139,6 +145,10 @@ def get_window_state(
     include_text: bool = True,
     include_screenshot: bool | None = None,
     ocr: bool = False,
+    ttl_s: int = 120,
+    save_to: str | None = None,
+    include_image: bool = True,
+    grid_space: Literal["screen","image"] = "screen",
     max_depth: int = 10,
     max_elements: int = 100,
     max_dim: int = 1440,
@@ -151,9 +161,12 @@ def get_window_state(
     grid: bool = False,
     show_cursor: bool = False,
 ) -> list[TextContent | ImageContent]:
-    """Observe one hwnd. Compact UIA first, optional window image with OCR. Scout caps at 800px, focus at 4096. grounding adds UIA/OCR centers and visual zoom hints on sparse canvases. Use current state_id plus element_id or screenshot_id. Unchanged images reuse pixels with fresh IDs. Setting goal pins the main HWND. Independent pointer by default. Use activate=true for keyboard or system input. System actions yield to external mouse input until explicit resume."""
+    """Observe one hwnd. Compact UIA first, optional window image with OCR. Scout caps at 800px, focus at 4096. grounding adds UIA/OCR centers and visual zoom hints on sparse canvases. Use current state_id plus element_id or screenshot_id. Use ttl_s=1–300 (default 120). include_image=false suppresses image bytes. save_to exports a new absolute PNG. Setting goal pins the main HWND. Independent pointer by default. Use activate=true for keyboard or system input. System actions yield to external mouse input until explicit resume."""
     safety.check()
-    if view != "auto" or grid or grounding or show_cursor:
+    if not 1 <= ttl_s <= 300:
+        raise ValueError("ttl_s must be 1–300.")
+    output = Output(save_to,include_image)
+    if view != "auto" or grid or grounding or show_cursor or save_to:
         if include_screenshot is False:
             raise ValueError("Visual options require a screenshot.")
         include_screenshot = True
@@ -170,13 +183,13 @@ def get_window_state(
         win_core.check_integrity(target)
         if win_core.user32.GetAncestor(hwnd, 2) != hwnd:
             raise ValueError("Select a top-level window.")
-        if not target["is_foreground"] or target["is_minimized"]:
+        if target["enabled"] and (not target["is_foreground"] or target["is_minimized"]):
             win_core.focus_window(hwnd)
             safety.log("focus_window", {"hwnd": hwnd})
-    return _response(*session.observe(hwnd, goal=goal, include_text=include_text, include_screenshot=include_screenshot,
+    return _response(*session.observe(hwnd, ttl_s=ttl_s, goal=goal, omit_pixels=not include_image and not save_to, include_text=include_text, include_screenshot=include_screenshot,
                          ocr=ocr, max_depth=max_depth, max_elements=max_elements, max_dim=max_dim,
                          compact_images=compact_images, pointer_mode=pointer_mode,
-                         grounding=grounding, grid=grid, show_cursor=show_cursor))
+                         grounding=grounding, grid=grid, grid_space=grid_space, show_cursor=show_cursor), output)
 
 
 @mcp.tool(structured_output=False)
@@ -208,26 +221,88 @@ def window_action(
     pressure: int | None = None,
     pointer_mode: Literal["system", "independent"] | None = None,
     compact_images: bool | None = None,
-    coord_space: Literal["image", "normalized"] = "image",
+    coord_space: Literal["image", "normalized", "root"] = "image",
     hold_before_ms: int = 0,
+    expect_close: bool = False,
+    wait_exit_ms: int = 100,
+    value: str | None = None,
+    wait_stable_ms: int = 0,
+    ignore_hover_change: bool = False,
+    restore_cursor: bool = False,
+    input_kind: Literal["text","shortcut"] = "text",
+    region: list[int] | None = None,
+    exact: bool = True,
+    match_index: int | None = None,
+    offset_x: int = 0,
+    offset_y: int = 0,
+    save_to: str | None = None,
+    include_image: bool = True,
+    observe_region: list[int] | None = None,
+    changed_region_crop: bool = False,
 ) -> list[TextContent | ImageContent]:
-    """Use latest state_id. Element actions: invoke, toggle, select, expand, collapse, set_value, focus, scroll_into_view. Focused: type, hotkey, hold_key(keys,duration_ms), key_sequence(sequence of 1–32 chords,interval_ms). Click, double_click, right_click, middle_click, hover, move, hold, scroll by element_id or screenshot_id and x,y. Scroll dx right/dy up in notches or scroll_x right/scroll_y down in units, duration_ms smooths. Drag to x2,y2 via path with optional hold_before_ms (0–2000). Draw with strokes=[[[x,y],[x,y]],...]. Touch uses 1–2 contacts in the same shape and requires prior system mode. Image pixels or normalized 0–1. Check changes and use fresh IDs. On human_intervention, wait for explicit user resume. Never replay."""
-    return _response(*session.act(state_id=state_id, action=action, element_id=element_id,
-        screenshot_id=screenshot_id, x=x, y=y, x2=x2, y2=y2, button=button, dx=dx, dy=dy,
-        duration_ms=duration_ms, text=text, keys=keys, sequence=sequence, interval_ms=interval_ms, settle_ms=settle_ms,
-        modifiers=modifiers, click_count=click_count, scroll_x=scroll_x, scroll_y=scroll_y, path=path,
-        strokes=strokes, pointer_mode=pointer_mode, compact_images=compact_images, coord_space=coord_space,
-        contacts=contacts, pressure=pressure, hold_before_ms=hold_before_ms))
+    """Use latest state_id. Invoke, toggle, select, expand, collapse, focus, scroll_into_view or set_value(text or value) by element_id. Type, hotkey, hold_key and key_sequence require safe focus. input_kind=shortcut allows selected hotkeys without a tree. Click, hover, move, hold, scroll, drag, draw or touch using observed image coordinates, normalized 0–1 or root inside the crop. click_text and hover_text use unique current OCR labels. Optional settle_ms after input, wait_stable_ms and observe_region. Use close or expect_close=true for intended closure. Inspect changes and child_modal_hwnd. On human_intervention wait for explicit user resume. Never replay."""
+    options = locals().copy()
+    output = Output(options.pop("save_to"), options.pop("include_image"), options.pop("observe_region"),
+                    options.pop("changed_region_crop"), session.require(state_id))
+    return _with_output(output, session.act, **options)
+
+
+def _with_output(output, operation, *args, **options):
+    # Apply to this call only. Never export a later unrelated frame or reuse a hidden image.
+    obs = session.last
+    if output.force:
+        obs.options["force_output"] = True
+    elif not output.send:
+        obs.options["omit_pixels"] = True
+    try:
+        return _response(*operation(*args, **options), output)
+    finally:
+        obs.options.pop("force_output",None)
+        obs.options.pop("omit_pixels",None)
 
 
 flow = WindowFlow(session, window_action)
 
 
+def _file_action(state_id, path, saving, submit):
+    obs = session.require(state_id)
+    args = session,flow.schema,state_id,path,saving,submit
+    if obs.options["pointer_mode"] == "system":
+        return _shared_call(dialogs.file_action,*args)
+    return _response(*dialogs.file_action(*args))
+
+
+@mcp.tool(structured_output=False)
+def file_dialog_save(state_id: str, path: str, confirm_overwrite: bool = False, submit: bool = False):
+    """Stage and read back an absolute filename in a foreground common Save dialog. Explicit submit only for a new path with extension. Never confirms overwrite."""
+    if confirm_overwrite:
+        raise ValueError("Automatic overwrite is disabled. Leave the replacement decision to the user.")
+    return _file_action(state_id,path,True,submit)
+
+
+@mcp.tool(structured_output=False)
+def file_dialog_open(state_id: str, path: str, submit: bool = False):
+    """Stage and verify an existing local file path in a foreground common Open dialog. Set submit=true only when opening is authorized."""
+    return _file_action(state_id,path,False,submit)
+
+
+@mcp.tool(structured_output=False)
+def ocr_find(state_id: str, text: str, region: list[int] | None = None,
+             exact: bool = True, match_index: int | None = None) -> str:
+    """Search cached visible OCR from get_window_state(ocr=true). Case-insensitive word spans, image centers, zero-based match_index. Does not consume the state."""
+    obs = session.require(state_id)
+    matches = labels.find(obs, text, region, exact, match_index)
+    return _json(dict(count=len(matches), matches=matches[:100], screenshot_id=obs.transform["id"],
+                      truncated=len(matches)>100))
+
+
 @mcp.tool(structured_output=False)
 def window_batch(state_id: str, steps: list[dict[str, Any]], screenshot_id: str | None = None,
-                 recheck_ms: int = 0):
-    """1–16 ordered window_action objects, one window and mode. Supply screenshot_id once for pixels. Step expect supports verify_window checks including region, pixels and value_equals. recheck_ms (0–5000) polls unmet checks per step without replay. Stops on first failure, focus or target drift, or changed image before more pixel input. Returns step reports and the final state. On human_intervention, wait for explicit user resume. No replay."""
-    return _response(*flow.batch(state_id, steps, screenshot_id, recheck_ms))
+                 recheck_ms: int = 0, observe_region: list[int] | None = None,
+                 changed_region_crop: bool = False, include_image: bool = True, save_to: str | None = None):
+    """1–16 ordered window_action objects, one window and mode. Supply screenshot_id once for coordinates. With ocr=true use click_text, wait_for_text(text,timeout_ms), then click_text on a fresh label. Step expect supports verify_window checks including region, pixels and value_equals. recheck_ms (0–5000) polls unmet checks per step without replay. Stops on first failure, focus or target drift, or changed image before more pixel input. Returns step reports and the final state. On human_intervention, wait for explicit user resume. No replay."""
+    output = Output(save_to,include_image,observe_region,changed_region_crop,session.require(state_id))
+    return _with_output(output,flow.batch,state_id,steps,screenshot_id,recheck_ms)
 
 
 @mcp.tool(structured_output=False)
@@ -276,8 +351,11 @@ def list_windows(
     query: str = "",
     compact: bool = False,
     shell: bool = False,
+    process: str | None = None,
+    exclude_process: str | None = None,
+    pid: int | None = None,
 ) -> str:
-    """Find windows by title or process. Use compact=true for inexpensive selection. Use shell=true to discover visible taskbars, tray regions, Start and desktop surfaces without clicking."""
+    """Find windows by title or process substring. Narrow with exact process, exclude_process and pid. Use compact=true for inexpensive selection. Use shell=true to discover visible taskbars, tray regions, Start and desktop surfaces without clicking."""
     safety.check()
     wins = win_core.shell_windows() if shell else win_core.list_windows(
         include_minimized=include_minimized,
@@ -288,6 +366,12 @@ def list_windows(
         key = query.strip().casefold()
         wins = [win for win in wins if key in win["title"].casefold()
                 or key in (win["process"] or "").casefold()]
+    if process:
+        wins = [w for w in wins if (w["process"] or "").casefold() == process.casefold()]
+    if exclude_process:
+        wins = [w for w in wins if (w["process"] or "").casefold() != exclude_process.casefold()]
+    if pid is not None:
+        wins = [w for w in wins if w["pid"] == pid]
     if compact:
         fields = ("hwnd", "title", "process", "pid", "is_foreground", "is_minimized",
                   "owner_hwnd", "enabled", "elevated")
@@ -326,13 +410,17 @@ def manage_window(
     y: int | None = None,
     width: int | None = None,
     height: int | None = None,
+    wait_exit_ms: int = 100,
 ) -> str:
-    """Manage a window: action is one of maximize, minimize, restore, close, move_resize, topmost, untopmost."""
+    """Maximize, minimize, restore, close, move_resize, topmost or untopmost. Close posts WM_CLOSE and reports window, process and modal outcomes after up to wait_exit_ms."""
     session.discard()
     safety.check()
     target = win_core.resolve_window(hwnd=hwnd, title_contains=title_contains, process_contains=process_contains)
     win_core.check_integrity(target)
-    res = win_core.manage_window(target["hwnd"], action=action, x=x, y=y, width=width, height=height)
+    if action.strip().lower() == "close":
+        res = win_core.request_close(target,wait_exit_ms,safety.check)
+    else:
+        res = win_core.manage_window(target["hwnd"], action=action, x=x, y=y, width=width, height=height)
     safety.log("manage_window", {"hwnd": target["hwnd"], "op": action})
     return _json({"result": res})
 
@@ -344,28 +432,52 @@ def launch_app(
     cwd: str | None = None,
     wait_for_title: str | None = None,
     timeout_s: float = 10.0,
+    env: dict[str,str] | None = None,
+    detach: bool = False,
+    return_state: bool = False,
 ) -> str:
-    """Launch a list_apps command, executable, document or URI. Optionally wait for a window title."""
+    """Launch an app or document. Executables accept env and detach. wait_for_title narrows matches. return_state=true waits for one PID-matched window and returns compact state when available."""
     session.discard()
     safety.check()
+    wait = bool(wait_for_title or return_state)
+    before = {w["hwnd"] for w in win_core.list_windows(include_minimized=True)} if wait else set()
     if command.startswith("app:"):
-        if args or cwd:
-            raise ValueError("AppsFolder commands do not accept args or cwd.")
+        if args or cwd or env is not None or detach:
+            raise ValueError("AppsFolder commands do not accept args, cwd, env or detach.")
         res = catalog.launch(command, safety.check)
     else:
-        res = win_core.launch_app(command=command, args=args, cwd=cwd)
+        res = win_core.launch_app(command=command, args=args, cwd=cwd, env=env, detach=detach)
     safety.log("launch_app", {"mode": res["mode"], "pid": res.get("pid")})
-    if wait_for_title:
+    if wait:
         deadline = time.monotonic() + max(0.5, min(60.0, timeout_s))
         found = None
+        title = (wait_for_title or "").casefold()
         while time.monotonic() < deadline:
             safety.check()
-            try:
-                found = win_core.resolve_window(title_contains=wait_for_title)
+            candidates = [w for w in win_core.list_windows() if title in w["title"].casefold()
+                          and not w["owner_hwnd"]]
+            same = [w for w in candidates if w["pid"] == res["pid"]]
+            # AppsFolder and launcher stubs may forward to another process.
+            fresh = [w for w in candidates if w["hwnd"] not in before] if title else []
+            choices = same or fresh
+            if len(choices) == 1:
+                found = choices[0]
+                res.update(hwnd=found["hwnd"], window_pid=found["pid"], matched_by="pid" if same else "new_title")
                 break
-            except ValueError:
-                time.sleep(0.2)
+            time.sleep(.12)
         res["window"] = found
+        if return_state and found and same:
+            try:
+                data,_ = session.observe(found["hwnd"], include_text=True, include_screenshot=False,
+                    ocr=False, max_depth=10, max_elements=100, max_dim=1440, compact_images=True)
+                if data["window"]["pid"] != res["pid"]:
+                    session.discard()
+                    raise ValueError("Launch target changed.")
+                res.update(data)
+            except Exception as exc:
+                res.update(observation_error=type(exc).__name__, next="Launch dispatched. Inspect the window before continuing.")
+        elif return_state:
+            res["next"] = "No unique PID match. Check list_windows and observe the intended target. Do not relaunch."
     return _json(res)
 
 
@@ -386,9 +498,15 @@ def screenshot(
     grid_step: int = 200,
     save_path: str | None = None,
     view: Literal["auto","scout","focus"] = "auto",
+    save_to: str | None = None,
+    include_image: bool = True,
+    grid_space: Literal["screen","image"] = "screen",
 ) -> list[TextContent | ImageContent]:
-    """Capture one window, region, monitor or the full virtual desktop. Scout caps at 800px. Focus uses native resolution."""
+    """Capture one window, region, monitor or desktop. save_to writes a new absolute PNG. include_image=false suppresses returned bytes. Scout caps at 800px. Focus uses native resolution."""
     safety.check()
+    if save_to is not None and (save_path is not None or fmt.lower() != "png"):
+        raise ValueError("save_to requires PNG and cannot be combined with save_path.")
+    output = Output(save_to,include_image)
     if view == "scout":
         max_dim = min(800, max_dim) if max_dim > 0 else 800
     elif view == "focus":
@@ -413,7 +531,8 @@ def screenshot(
     elif hwnd is not None or title_contains is not None:
         win = win_core.resolve_window(hwnd=hwnd, title_contains=title_contains)
         return _window_image(win, {"window": win}, max_dim=max_dim, fmt=fmt, quality=quality,
-                             show_cursor=show_cursor, grid=grid, grid_step=grid_step, save_path=save_path)
+                             show_cursor=show_cursor, grid=grid, grid_step=grid_step, save_path=save_path,
+                             output=output, grid_space=grid_space)
     return _capture_result(
         region=region,
         monitor_index=monitor_index,
@@ -424,22 +543,67 @@ def screenshot(
         grid=grid,
         grid_step=grid_step,
         save_path=save_path,
-        extra=extra,
+        extra=extra, output=output, grid_space=grid_space,
     )
 
 
 @mcp.tool(structured_output=False)
 def zoom(screenshot_id: str, region: list[int], state_id: str | None = None,
          grid: bool = False, show_cursor: bool = False,
-         space: Literal["image","root"] = "image") -> list[TextContent | ImageContent]:
-    """Fresh native crop from image [left,top,width,height]. Use current state_id for window input. space=root reads the original scout coordinates with the latest IDs. Omit it only for legacy screenshot images."""
+         space: Literal["image","root"] = "image", grid_space: Literal["screen","image"] = "screen",
+         save_to: str | None = None, include_image: bool = True) -> list[TextContent | ImageContent]:
+    """Fresh native crop from image [left,top,width,height]. parent_bbox_in_root maps the view back to the original. grid_space=image labels local pixels. Use current state_id for window input. space=root reads the original scout coordinates with the latest IDs. Omit it only for legacy screenshot images."""
     safety.check()
+    output = Output(save_to,include_image)
     if state_id is not None:
-        return _response(*session.zoom(state_id,screenshot_id,region,grid,show_cursor,space))
+        session.require(state_id)
+        return _with_output(output,session.zoom,state_id,screenshot_id,region,grid,show_cursor,space,grid_space)
     if space != "image":
         raise ValueError("Root coordinates require a guarded state_id.")
-    raw,fmt,tf = screen.zoom(screenshot_id,region,grid,show_cursor)
-    return _response({"screenshot": tf},(raw,fmt))
+    raw,fmt,tf = screen.zoom(screenshot_id,region,grid,show_cursor,grid_space)
+    return _response({"screenshot": tf},(raw,fmt),output)
+
+
+@mcp.tool(structured_output=False)
+def capture_burst(hwnd: int, count: int = 4, interval_ms: int = 400, layout: Literal["grid"] = "grid",
+                  max_dim: int = 640, save_to: str | None = None, include_image: bool = True):
+    """Collect 2–9 sequential window samples into one inspection-only PNG. Returns actual sample times. No input coordinates."""
+    import io
+    import math
+    from PIL import Image
+    from pointer import _wait
+    if not 2 <= count <= 9 or not 50 <= interval_ms <= 2000 or not 160 <= max_dim <= 1024:
+        raise ValueError("Use count 2–9, interval_ms 50–2000 and max_dim 160–1024.")
+    safety.check()
+    output = Output(save_to,include_image)
+    win = win_core.resolve_window(hwnd=hwnd)
+    win_core.check_integrity(win)
+    if win_core.user32.GetAncestor(hwnd,2) != hwnd:
+        raise ValueError("Choose a top-level window.")
+    session.discard()
+    screen.invalidate()
+    cols = math.ceil(math.sqrt(count))
+    times = []
+    start = time.perf_counter()
+    for i in range(count):
+        _wait(start + i*interval_ms/1000 - time.perf_counter(),safety.check)
+        now = win_core.resolve_window(hwnd=hwnd)
+        if any(win[k] != now[k] for k in ("class_name","pid","title","bounds","enabled")):
+            raise ValueError("Burst target changed. Reobserve.")
+        times.append(round((time.perf_counter()-start)*1000))
+        frame,_,_ = capture_window(now)
+        frame.thumbnail((max_dim,max_dim),Image.Resampling.LANCZOS)
+        if not i:
+            w,h = frame.size
+            sheet = Image.new("RGB",(cols*w,math.ceil(count/cols)*h))
+        if frame.size != (w,h):
+            raise ValueError("Burst frame size changed.")
+        sheet.paste(frame,((i%cols)*w,(i//cols)*h))
+    safety.check()
+    buf = io.BytesIO()
+    sheet.save(buf,format="PNG",compress_level=3)
+    tf = dict(img_width=sheet.width,img_height=sheet.height,format="png",source="contact_sheet")
+    return _response(dict(count=count,columns=cols,sample_ms=times,screenshot=tf), (buf.getvalue(),"png"),output)
 
 
 @mcp.tool(structured_output=False)
@@ -571,6 +735,7 @@ def _mouse(action, x=None, y=None, x2=None, y2=None, button="left", clicks=1, dx
         if not hit:
             raise ValueError("No window at the requested point.")
         if hit not in checked:
+            dialogs.guard(win_core.user32.GetAncestor(hit, 2))
             win_core.check_integrity(win_core.resolve_window(hwnd=hit))
             checked.add(hit)
         if target:
@@ -644,6 +809,7 @@ def _type_into(target, text, m, interval_ms, sensitive):
     win_core.check_integrity(target)
     def check():
         safety.check()
+        dialogs.guard(target["hwnd"])
         win_core.check_target(target["hwnd"], target["pid"])
     check()
     focus = uia.focus_token(target["hwnd"])
@@ -680,6 +846,7 @@ def keyboard_hotkey(
     win_core.check_integrity(target)
     def check():
         safety.check()
+        dialogs.guard(target["hwnd"])
         win_core.check_target(target["hwnd"], target["pid"])
     times = max(1, min(20, int(repeat)))
     for i in range(times):
@@ -773,6 +940,7 @@ def _run_actions(steps, include_screenshot):
 
     def check():
         safety.check()
+        dialogs.guard(target["hwnd"])
         win_core.check_target(target["hwnd"], target["pid"])
 
     for idx, step in enumerate(steps):

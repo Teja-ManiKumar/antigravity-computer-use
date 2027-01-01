@@ -2,6 +2,15 @@
 
 All notable changes to this plugin are documented here.
 
+## 0.8.0
+
+- Added file_dialog_save and file_dialog_open. Both stage by default. A filename Edit uses verified keyboard entry and exact readback. Existing destinations and automatic overwrite confirmation are refused by the Save helper. Detected nested standard prompts require human review.
+- Added ocr_find, click_text, hover_text and batch wait_for_text. Text is matched against the latest visible words after each step. Stale coordinate steps still stop. Added delivery warnings and opt-in system restore_cursor, subordinate to takeover.
+- Added explicit post-dispatch timing through 10000 ms, wait_stable_ms, a conservative hover tint check and a shortcut path with direct focus protection. Invalid arguments preserve the state. Added value for set_value and ttl_s up to 300.
+- Added modal handoff, expect_close, guarded close, wait_exit_ms, process exit reporting, process and PID filters, and executable launch options env, detach and return_state.
+- Added root-space actions within the active crop, parent_bbox_in_root, pointer_image and image-pixel grids. Added save_to for new PNGs, include_image, observe_region, changed_bbox, changed_region_crop and capture_burst.
+- The interface now has 28 tools. All original names remain. Added five Windows verification scripts and extended the tool, image and intervention checks. No dependency changes.
+
 ## 0.7.0
 
 - System-mode actions and batches now yield to external mouse movement over three physical pixels or an unexpected sampled mouse-button state. The existing emergency latch releases server-held inputs and pauses further control. The independent pointer stays the default.

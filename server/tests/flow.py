@@ -31,7 +31,10 @@ async def tools():
                 assert "PRIVATE_FIXTURE" not in value and "refresh_error" not in result, value[:350]
                 if len(reply.content) == 2:
                     pic = Image.open(io.BytesIO(base64.b64decode(reply.content[1].data)))
-                    assert pic.size == (result["screenshot"]["img_width"], result["screenshot"]["img_height"])
+                    if "image_region" in result:
+                        assert pic.size == tuple(result["image_region"][2:])
+                    else:
+                        assert pic.size == (result["screenshot"]["img_width"], result["screenshot"]["img_height"])
                     pic.verify()
                     result["_bytes"] = len(reply.content[1].data)
                 return result

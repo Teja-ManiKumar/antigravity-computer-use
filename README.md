@@ -21,7 +21,7 @@ On compatible Win32 apps, it can even draw multi-stroke sketches in a background
 
 ## What it can do
 
-Version 0.7.0 adds automatic mouse takeover detection during shared input. The independent pointer is still the default. All 24 tools remain available. See [design notes](DESIGN.md) for limits and coordinate rules.
+Version 0.8.0 adds guarded file dialogs, OCR actions, post-input stability checks, panel captures and motion sheets. All 28 tools use the existing local server. See [design notes](DESIGN.md) for limits and coordinate rules.
 
 - **Inspect small targets.** Use a low-resolution scout image, then zoom one region at native resolution. Optional grounding offers UIA centers, OCR labels and up to six edge-rich regions on sparse views. Treat visual regions as places to inspect.
 - **Work in short batches.** Send up to 16 steps with optional checks. AGY refreshes after each action and returns step results and one final observation. A failed check stops the sequence. Earlier actions stay applied.
@@ -32,7 +32,7 @@ Version 0.7.0 adds automatic mouse takeover detection during shared input. The i
 - **Capture one window at a time:** uses Windows Graphics Capture so covered windows still render cleanly, caches unchanged frames via SHA-256 (`unchanged_from`), and optionally runs local Windows OCR without re-running it on identical frames.
 - **Independent pointer by default:** sends Win32 mouse messages directly to compatible client areas (clicks, double/triple clicks, drags, scrolls, holds, and multi-stroke `draw` batches) with a click-through arrow overlay so you can see where it's acting while keeping your real mouse free.
 - **Shared Windows mouse when needed:** switch to `pointer_mode="system"` with `activate=true` for apps that only respond to physical input, Alt chords, title bars, or drags across controls.
-- **Guarded actions:** single-use `state_id` tokens (120 s TTL), foreground/PID/class/bounds checks, hit-testing, pixel-drift checks beneath clicks, password redaction, and a replaceable UIA worker subprocess so a frozen app can't lock up the server.
+- **Guarded actions:** single-use `state_id` tokens (120 s default TTL, up to 300 s), foreground/PID/class/bounds checks, hit-testing, pixel-drift checks beneath clicks, password redaction, and a replaceable UIA worker subprocess so a frozen app can't lock up the server.
 - **Instant kill switch:** double-tap `Escape` (within 450 ms) or press `Ctrl+Alt+F12` at any time to pause input and release keys/buttons pressed by the server.
 
 ## Sharing the cursor
@@ -97,18 +97,38 @@ For a known checkbox with an observed ID e8, a batch can check a toggle before a
 
 For ink, ask AGY to draw several strokes in one action on a blank canvas and verify the result. For touch, start with pointer_mode="system", activate=true and include_screenshot=true. A two-finger spread uses action="touch" and contacts like [[[200,180],[150,180]],[[320,180],[370,180]]]. Choose points from the real observed surface. Only use shared input where authorized.
 
+## Difficult Windows targets
+
+**Save As and Open.** Observe the actual foreground dialog with `activate=true, include_text=true, max_depth=12, max_elements=400`. On an English Windows common dialog, `file_dialog_save(state_id=latest, path=absolute_path)` stages the name. Check `verified_edit_path`, directory and selected type. With permission to save a new file, use the newest state and `submit=true`. The helper refuses existing paths and never accepts overwrite. `file_dialog_open` requires an existing path. A closed dialog does not prove that host software finished writing a file. Verify the actual destination.
+
+**Owner-drawn menus.** Start with `get_window_state(hwnd=target, include_text=false, ocr=true, view="focus", include_image=false)`. Inspect `ocr_find` for duplicates. After confirming the labels, send one `window_batch` with the current state and these steps.
+
+```json
+[
+  {"action":"click_text","text":"View"},
+  {"action":"wait_for_text","text":"Show Vortex Wake Lines","timeout_ms":2000},
+  {"action":"click_text","text":"Show Vortex Wake Lines","settle_ms":250}
+]
+```
+
+Inspect the result or a meaningful postcondition. Use `wait_stable_ms=800` for a stationary panel. On a continuously animated viewport, verify a property or a specific region. If a new window appears, inspect `child_modal_hwnd` separately. Never replay unverified input.
+
+**CAD and simulation.** Choose `grid=true, grid_space="image"` for rulers in actionable pixels. Use `coord_space="root"` for an original-image point within the current zoom. Use `observe_region=[x,y,w,h]` on a click or batch to return only the panel of interest, or `changed_region_crop=true` for a padded change crop. The action space stays at the full current image. `image_region` tells you which portion arrived. `save_to` requires a new absolute local PNG path with an existing parent. `include_image=false` omits PNG bytes from the response. For inspection of motion, use `capture_burst(hwnd=target,count=4,interval_ms=400)`.
+
 ## Tools
 
 | Group | Tools |
 | --- | --- |
-| Discovery & windows | `desktop_status`, `list_apps`, `list_windows`, `launch_app`, `focus_window`, `manage_window` |
+| File dialogs | `file_dialog_open`, `file_dialog_save` stage a checked local path by default. Only `submit=true` requests submission. |
+| Visual inspection | `ocr_find` returns indexed OCR centers. `capture_burst` returns a single inspection grid. |
+| Discovery & windows | `desktop_status`, `list_apps`, `list_windows`, `launch_app`, `focus_window`, `manage_window`. Filter by `pid`, `process`, `exclude_process`. Launch executables with `env`, `detach` or `return_state`. Close uses `wait_exit_ms`. |
 | `get_window_state` | Set `goal` to inspect, edit, draw, navigate, test, design, model, sketch or dimension to pin the main HWND. `grounding=true` adds candidates. |
 | `zoom` | `space="image"` (default) or `space="root"` for the original guarded image coordinates. Supply the current IDs and `region=[left,top,width,height]`. |
-| `window_action` | Check for human_intervention during shared actions. Drag with optional `hold_before_ms` (0–2000, default 0). `key_sequence` takes 1–32 chords, 0–500 ms interval and up to 12 s of requested timing. |
-| `window_batch` | Up to 16 steps. `recheck_ms` (0–5000 per step, default 0) polls failed `expect` checks. Supports `hold_before_ms` on drag or grouped down. Uses the same checks as verify_window. On takeover, inspect the stopped steps. |
+| `window_action` | Use `click_text`, `hover_text`, `input_kind="shortcut"` for allowed hotkeys, or `close`. `restore_cursor=true` is opt-in for shared pointer actions. Stop on human_intervention. Drag with optional `hold_before_ms` (0–2000, default 0). `key_sequence` takes 1–32 chords, 0–500 ms interval and up to 12 s of requested timing. |
+| `window_batch` | Up to 16 steps including `wait_for_text`. `recheck_ms` (0–5000 per step, default 0) polls failed `expect` checks. Supports `hold_before_ms` on drag or grouped down. Uses the same checks as verify_window. On takeover, inspect the stopped steps. |
 | `verify_window` | `expect` accepts text, title_contains, element_id, focused_element, value_contains or exact `value_equals` with element_id, optional `region` and `pixels` (changed, unchanged, stable). `timeout_ms` up to 10000. |
 | `session_info` | Live state, goal, `main_hwnd`, four `successful_state_ids` and eight recent handle/PID pairs. `clear=true` invalidates the state and clears history. |
-| Detailed inspection | `screenshot`, `ui_tree`, `find_ui_elements`, `wait_for` |
+| Detailed inspection | `screenshot` with optional `save_to` or `include_image=false`, `ui_tree`, `find_ui_elements`, `wait_for` |
 | Direct / legacy controls | `element_action`, `mouse_action`, `keyboard_type`, `keyboard_hotkey`, `clipboard`, `run_actions` |
 | Overlay & safety | `highlight`, `control_state` |
 
@@ -141,6 +161,11 @@ From `server/` on an unlocked Windows desktop (after running `.\install.ps1`), r
 .\.venv\Scripts\python.exe -B .\tests\verify_batch.py
 .\.venv\Scripts\python.exe -B .\tests\verify_timing.py
 .\.venv\Scripts\python.exe -B .\tests\verify_touch.py
+.\.venv\Scripts\python.exe -B .\tests\verify_dialog.py
+.\.venv\Scripts\python.exe -B .\tests\verify_labels.py
+.\.venv\Scripts\python.exe -B .\tests\verify_stability.py
+.\.venv\Scripts\python.exe -B .\tests\verify_output.py
+.\.venv\Scripts\python.exe -B .\tests\verify_lifecycle.py
 ```
 
 For a hands-on test, run `.\.venv\Scripts\python.exe -B .\tests\verify_takeover.py --manual` from the installed server directory. Wait until the pointer lands on the left rectangle on the disposable AGY pad. Move it a few pixels during the five-second hold. The test checks the paused state, a balanced release and rejection of another command, then closes its private server. Run without `--manual` to test explicit resume and fresh actions automatically.

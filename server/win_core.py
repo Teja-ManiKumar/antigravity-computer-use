@@ -1226,6 +1226,50 @@ def focus_window(hwnd: int) -> dict[str, Any]:
     return _verified_focus(hwnd)
 
 
+def request_close(win, wait_exit_ms=100, check=lambda: None):
+    """Keep the original process handle through WM_CLOSE. Never terminate an application."""
+    import win32api
+    import win32con
+    import win32event
+    import win32process
+    import dialogs
+    if not 0 <= wait_exit_ms <= 10000:
+        raise ValueError("wait_exit_ms must be 0–10000.")
+    hwnd = win["hwnd"]
+    check_integrity(win)
+    dialogs.guard(hwnd)
+    child = dialogs.child_modal(win)
+    if child or not win["enabled"]:
+        return dict(closed_requested=False, **dialogs.handoff(win,child))
+    process = win32api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | win32con.SYNCHRONIZE, False, win["pid"])
+    try:
+        check()
+        now = resolve_window(hwnd=hwnd)
+        if any(now[k] != win[k] for k in ("pid","title","class_name","enabled")):
+            raise ValueError("Window changed before close. Observe again.")
+        if not user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        deadline = time.perf_counter()+wait_exit_ms/1000
+        while True:
+            check()
+            exited = win32event.WaitForSingleObject(process,0)==win32event.WAIT_OBJECT_0
+            closed = exited or not user32.IsWindow(hwnd)
+            if not closed:
+                child = dialogs.child_modal(win)
+                if child:
+                    return dict(closed_requested=True,closed=False,**dialogs.handoff(win,child))
+            remaining = deadline-time.perf_counter()
+            if exited or remaining <= 0:
+                break
+            time.sleep(min(.025,remaining))
+        result = dict(hwnd=hwnd, closed_requested=True, closed=closed, still_exists=not closed, exited=exited)
+        if exited:
+            result["exit_code"] = win32process.GetExitCodeProcess(process)
+        return result
+    finally:
+        process.Close()
+
+
 def manage_window(
     hwnd: int,
     action: str,
@@ -1244,9 +1288,7 @@ def manage_window(
     elif act == "restore":
         user32.ShowWindow(hwnd, SW_RESTORE)
     elif act == "close":
-        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-        time.sleep(0.1)
-        return {"hwnd": hwnd, "closed_requested": True, "still_exists": bool(user32.IsWindow(hwnd))}
+        return request_close(describe_window(hwnd))
     elif act == "topmost":
         user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
     elif act == "untopmost":
@@ -1266,23 +1308,32 @@ def manage_window(
     return describe_window(hwnd)
 
 
-def launch_app(command: str, args: list[str] | None = None, cwd: str | None = None) -> dict[str, Any]:
+def launch_app(command: str, args: list[str] | None = None, cwd: str | None = None, env=None, detach=False) -> dict[str, Any]:
     cmd = command.strip()
     if not cmd:
         raise ValueError("command must be non-empty")
+    if (env is not None or detach) and (not cmd.lower().endswith((".exe",".com")) or "://" in cmd):
+        raise ValueError("env and detach require an executable command.")
     if ("://" in cmd or cmd.startswith("ms-")) and not args:
         os.startfile(cmd)  # noqa: S606 - intentional URI/protocol launch requested by user
         return {"launched": cmd, "mode": "uri", "pid": None}
     if os.path.isfile(cmd) and not args and os.path.splitext(cmd)[1].lower() not in (".exe", ".com", ".bat", ".cmd"):
         os.startfile(cmd)  # noqa: S606 - open document with default app
         return {"launched": cmd, "mode": "file", "pid": None}
+    child_env = None
+    if env is not None:
+        if any(not key or "=" in key or "\0" in key+value for key,value in env.items()):
+            raise ValueError("Invalid environment key or value.")
+        child_env = os.environ.copy()
+        child_env.update({key.upper():value for key,value in env.items()})
+    flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_BREAKAWAY_FROM_JOB) if detach else 0
     full_cmd = [cmd, *(args or [])]
     proc = subprocess.Popen(
         full_cmd,
-        cwd=cwd or None,
+        cwd=cwd or None, env=child_env, creationflags=flags,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         close_fds=True,
     )
-    return {"launched": full_cmd, "mode": "process", "pid": proc.pid}
+    return {"launched": full_cmd, "mode": "process", "pid": proc.pid, "detached":detach}

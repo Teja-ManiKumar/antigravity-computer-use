@@ -9,11 +9,12 @@ from typing import get_type_hints
 
 from pydantic import ConfigDict, ValidationError, create_model
 
+import labels
+from delivery import changed_bbox
 import win_core
 from pointer import ACTIONS, _wait
 from safety import HumanIntervention
 from screen_engine import ScreenEngine
-from window_session import validate_chords
 
 SEMANTIC = {"invoke","toggle","select","expand","collapse","focus","set_value","scroll_into_view"}
 KEYBOARD = {"type","hotkey","hold_key","key_sequence"}
@@ -24,7 +25,7 @@ def step_schema(action):
     hints = get_type_hints(action)
     fields = {name:(hints[name], ... if p.default is p.empty else p.default)
               for name,p in inspect.signature(action).parameters.items()
-              if name not in ("state_id","screenshot_id","pointer_mode","compact_images")}
+              if name not in ("state_id","screenshot_id","pointer_mode","compact_images","observe_region","changed_region_crop","include_image","save_to")}
     return create_model("WindowStep", __config__=ConfigDict(extra="forbid", strict=True), **fields)
 
 
@@ -99,6 +100,8 @@ def matches(obs, expect, baseline, prior=None):
         point = ScreenEngine.image_point(obs.transform,r["cx"],r["cy"])
         return point and inside(*point)
 
+    if "_ocr" in expect:
+        return bool(labels.find(obs, **expect["_ocr"]))
     if "pixels" in expect:
         mode = expect["pixels"]
         if not pixels_match(prior if mode=="stable" else baseline,obs,mode,region):
@@ -129,7 +132,7 @@ class InterruptedTarget(ValueError):
         super().__init__(reason)
         self.recovery = {"reason":reason,"next":guidance + " Inspect before continuing. Do not replay."}
         if dialog:
-            self.recovery["dialog_hwnd"] = dialog
+            self.recovery.update(dialog_hwnd=dialog, child_modal_hwnd=dialog)
 
 
 def check_target(initial, current, check_title=True):
@@ -263,6 +266,8 @@ class WindowFlow:
             "foreground": initial.window["is_foreground"] != last.window["is_foreground"],
             "accessibility": last.tree != initial.tree if last.elements and initial.elements else None,
             "pixels": last.frame_key != initial.frame_key if initial.frame_key and last.frame_key else None}
+        if data["changes"]["pixels"]:
+            data["changes"]["changed_bbox"] = changed_bbox(initial,last)
         if not last.transform:
             return data, None
         if "unchanged_from" in data["screenshot"] and image:
@@ -297,32 +302,40 @@ class WindowFlow:
             expect = step.pop("expect",None)
             if expect is not None:
                 validate_expect(expect,initial)
+            if step.get("action") == "wait_for_text":
+                timeout = step.pop("timeout_ms", 1500)
+                if (expect is not None or step.keys()-{"action","text","region","exact","match_index"}
+                        or type(timeout) is not int or not 0 <= timeout <= 5000):
+                    raise ValueError("wait_for_text takes text, region, exact, match_index and timeout_ms 0–5000.")
+                try:
+                    spec = self.schema.model_validate(step).model_dump()
+                except ValidationError:
+                    raise ValueError(f"Invalid wait_for_text fields at step {i}.") from None
+                labels.validate(initial,spec["text"],spec["region"],spec["match_index"])
+                query = {k:spec[k] for k in ("text","region","exact","match_index")}
+                prepared.append((i,end,{"action":"wait_for_text","timeout_ms":timeout},{"_ocr":query},False))
+                continue
             if step == {"action":"verify"} and expect:
                 prepared.append((i,end,step,expect,False))
                 continue
             try:
                 args = self.schema.model_validate(step).model_dump()
-            except ValidationError:
-                raise ValueError(f"Invalid arguments at step {i}. Check window_action fields.") from None
+            except ValidationError as exc:
+                field = ".".join(map(str,exc.errors()[0]["loc"]))
+                raise ValueError(f"Invalid field {field} at step {i}. Check window_action parameters.") from None
             op = args["action"].strip().lower()
             args["action"] = op
-            if op not in ACTIONS | SEMANTIC | KEYBOARD | {"touch"}:
+            if op not in ACTIONS | labels.ACTIONS | SEMANTIC | KEYBOARD | {"touch","close"}:
                 raise ValueError(f"Unsupported action at step {i}.")
+            try:
+                self.session.preflight(initial,args)
+            except ValueError as exc:
+                raise ValueError(f"Step {i} failed validation. {exc}") from None
             if op == "touch" and initial.options["pointer_mode"] != "system":
                 raise ValueError("Touch requires an initial system-mode observation.")
-            if (op in ("type","set_value")) != (args["text"] is not None):
-                raise ValueError(f"Invalid text parameter at step {i}.")
-            if (op in ("hold_key","hotkey")) != (args["keys"] is not None):
-                raise ValueError(f"Invalid keys at step {i}.")
-            if (op == "key_sequence") != (args["sequence"] is not None):
-                raise ValueError(f"Invalid sequence at step {i}.")
-            if (op == "draw") != (args["strokes"] is not None) or (op == "touch") != (args["contacts"] is not None):
-                raise ValueError(f"Invalid stroke/contact arguments at step {i}.")
-            if op in {"hold_key","hotkey","key_sequence"}:
-                validate_chords(op,args["keys"],args["sequence"],args["interval_ms"],args["duration_ms"])
-            if not 0 <= args["hold_before_ms"] <= 2000 or (args["hold_before_ms"] and op != "drag"):
-                raise ValueError("hold_before_ms requires drag and must be 0–2000.")
             eid = args["element_id"]
+            if op=="close" and end != len(steps)-1:
+                raise ValueError("close must be the final step.")
             if eid is not None and eid.lstrip("#") not in initial.elements:
                 raise ValueError(f"Unknown initial element at step {i}.")
             pixels = (op in ACTIONS or op == "touch") and eid is None
@@ -343,7 +356,10 @@ class WindowFlow:
                         if not all(0 <= v <= 1 for v in p):
                             raise ValueError(f"Normalized point outside image at step {i}.")
                     else:
-                        self.session.screen.project(tf,*p)
+                        if args["coord_space"] == "root":
+                            self.session.screen.root_point(tf,*p)
+                        else:
+                            self.session.screen.project(tf,*p)
             if op in SEMANTIC and not eid:
                 raise ValueError(f"Step {i} requires an element_id.")
             prepared.append((i,end,args,expect,pixels))
@@ -357,7 +373,7 @@ class WindowFlow:
         prepared = self._prepare(initial,steps,screenshot_id)
         reports = []
         if initial.options["pointer_mode"] == "system" and any(
-                args["action"] != "verify" for _,_,args,_,_ in prepared):
+                args["action"] not in ("verify","wait_for_text") for _,_,args,_,_ in prepared):
             try:
                 with s.safety.shared_input():
                     return self._run(initial,prepared,reports,recheck_ms)
@@ -388,10 +404,10 @@ class WindowFlow:
                     raise TimeoutError("Batch deadline reached.")
                 self._live(initial,True)
                 eid = (args.get("element_id") or "").lstrip("#")
-                if op == "verify":
+                if op in ("verify","wait_for_text"):
                     data,raw = self._observe(obs)
                 else:
-                    if op in KEYBOARD and (not expected_focus or obs.focus != expected_focus):
+                    if op in KEYBOARD and args.get("input_kind") != "shortcut" and (not expected_focus or obs.focus != expected_focus):
                         raise InterruptedTarget("focus_changed","Inspect focused_element before further keys.")
                     if pixels and (not obs.transform or obs.frame_key != initial.frame_key):
                         raise ValueError("Image changed. Reobserve before further pixel input.")
@@ -403,13 +419,27 @@ class WindowFlow:
                     data,raw = s.act_observed(s.require(state_id),
                                               screenshot_id=obs.transform["id"] if pixels else None,**args)
                     item["dispatched"] = True
+                    if data.get("result",{}).get("pointer_image") is not None:
+                        item["pointer_image"] = data["result"]["pointer_image"]
+                    if "delivery_warning" in data:
+                        item["delivery_warning"] = data["delivery_warning"]
+                    if "stable" in data:
+                        item["stable"] = data["stable"]
+                        if not data["stable"]:
+                            item["reason"] = "stability_timeout"
+                            data.update(steps=reports, ok=False, reason=item["reason"])
+                            return self._final(initial,data,(raw,data) if raw else image)
+                    if data.get("closed") or data.get("reason") == "modal_or_disabled" or data.get("closed") is False:
+                        item["ok"] = bool(data.get("closed")) and not expect
+                        data.update(steps=reports, ok=item["ok"] and end == prepared[-1][1])
+                        return data, None
                     if data.get("refresh_error") or not s.last:
                         raise RuntimeError("Refresh failed.")
                     if op == "focus":
                         if not s.last.elements.get(eid,{}).get("focused"):
                             raise ValueError("Focus not acquired.")
                         expected_focus = s.last.focus
-                data,image,matched,retries = self._assess(obs,expect,data,raw,image,recheck_ms,
+                data,image,matched,retries = self._assess(obs,expect,data,raw,image,args.get("timeout_ms",recheck_ms),
                                                           batch=True,deadline=started+20)
                 if retries:
                     item["rechecks"] = retries
@@ -431,6 +461,9 @@ class WindowFlow:
             except Exception as exc:
                 recovery = self._failure(initial,exc,True)
                 item["error"] = type(exc).__name__
+                if op in labels.ACTIONS and isinstance(exc,ValueError) and str(exc).startswith(("OCR text","Ambiguous OCR")):
+                    item["error"] = str(exc)
+                    recovery.update(reason="ocr_target_unavailable",next="Observe with ocr=true and use ocr_find. Do not replay earlier steps.")
                 if isinstance(exc, ValueError) and str(exc) in {
                         "Element changed.",
                         "Image changed. Reobserve before further pixel input.", "Focus not acquired."}:

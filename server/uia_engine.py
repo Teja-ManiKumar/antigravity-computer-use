@@ -9,6 +9,7 @@ from typing import Any
 
 import uiautomation as auto
 
+import dialogs
 import win_core
 from win_core import focus_window
 
@@ -25,6 +26,7 @@ INTERACTIVE_TYPES = {
     "RadioButtonControl",
     "SliderControl",
     "SpinnerControl",
+    "SplitButtonControl",
     "SplitButtonControl",
     "TabItemControl",
     "TreeItemControl",
@@ -210,7 +212,19 @@ class UIAEngine:
         if reset or self._active_hwnd != hwnd:
             self._elements.clear()
         self._active_hwnd = hwnd
-        self._pid = win_core.resolve_window(hwnd=hwnd)["pid"]
+        current = win_core.resolve_window(hwnd=hwnd)
+        if not current["enabled"]:
+            raise ValueError("Disabled owner. Inspect the owned dialog separately.")
+        self._pid = current["pid"]
+        self._file_candidate = current["class_name"] == "#32770"
+
+    def filename_matches(self, hwnd, rid, text):
+        def read():
+            ctrl = auto.GetFocusedControl()
+            return bool(ctrl and not _is_password(ctrl) and _rid(ctrl) == tuple(rid)
+                        and ctrl.GetTopLevelControl().NativeWindowHandle == hwnd
+                        and ctrl.GetValuePattern().Value == text)
+        return self._submit(read)
 
     def observed_token(self, eid: str) -> tuple:
         return self._submit(lambda: self._elements[eid][4])
@@ -230,6 +244,15 @@ class UIAEngine:
             self._counter += 1
             el_id = f"e{self._counter}"
         meta = _serialize_ctrl(ctrl, el_id, depth)
+        if self._file_candidate and meta["type"]=="Edit" and not meta["is_password"] and not meta["automation_id"].startswith("System."):
+            parent = ctrl
+            for _ in range(5):
+                if parent.AutomationId == "FileNameControlHost":
+                    meta["filename_edit"] = True
+                    break
+                parent = parent.GetParentControl()
+                if parent is None or parent.NativeWindowHandle == hwnd:
+                    break
         self._elements[el_id] = (ctrl, hwnd, meta, self._pid, rid)
         # Bound cache size to avoid retaining thousands of stale COM proxies.
         if len(self._elements) > 1500:
@@ -326,6 +349,8 @@ class UIAEngine:
                             parts.append(f'"{meta["name"]}"')
                         if meta["automation_id"]:
                             parts.append(f"aid={meta['automation_id']}")
+                        if meta.get("filename_edit"):
+                            parts.append("[filename]")
                         if meta.get("value") is not None:
                             parts.append(f'val="{str(meta["value"]).replace(chr(10), " ").replace(chr(13), " ")}"')
                         if focused:
@@ -477,6 +502,7 @@ class UIAEngine:
                 if strict and not point_only:
                     win_core.check_target(hwnd, pid)
             live = win_core.resolve_window(hwnd=hwnd)
+            dialogs.guard(hwnd)
             if live["pid"] != pid or (rid and rid != _rid(ctrl)):
                 raise ValueError("Stale element. Observe again.")
             if not live["enabled"] or not ctrl.IsEnabled or (act != "scroll_into_view" and ctrl.IsOffscreen):
@@ -552,6 +578,16 @@ class UIAEngine:
             elif act == "set_value":
                 if text is None:
                     raise ValueError("text is required for set_value")
+                if dialogs.file_edit(live, meta):
+                    if not text or any(ord(ch) < 32 for ch in text):
+                        raise ValueError("Filename requires nonempty literal text without control characters.")
+                    if meta["type"] != "Edit" or not rid:
+                        raise ValueError("Select the filename Edit (aid=1001), not its container.")
+                    check()
+                    win_core.check_target(hwnd, pid)
+                    if not ctrl.SetFocus():
+                        raise RuntimeError("Could not focus the filename edit.")
+                    return {"_filename": (hwnd, pid, rid)}
                 vp = getattr(ctrl, "GetValuePattern", lambda: None)()
                 if vp is not None and not vp.IsReadOnly:
                     apply_pattern(vp.SetValue, text)

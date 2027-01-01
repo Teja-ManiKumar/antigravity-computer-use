@@ -33,6 +33,7 @@ async def main(manual):
                 step = dict(action="hold",x=x,y=y,duration_ms=5000 if manual else 260 if independent else 1600)
                 if kind == "movement" and not manual:
                     step["modifiers"] = ["ctrl"]
+                    step["restore_cursor"] = True
                 if kind == "batch":
                     end = point(d,450,145)
                     step.update(action="drag",x2=end[0],y2=end[1])
