@@ -700,6 +700,7 @@ class SharedCursor:
         self.abort = abort
         self.expected: tuple[int, int] | None = None
         self.busy = False
+        self.hold_deadline = None
 
     @contextmanager
     def watch(self):
@@ -725,12 +726,16 @@ class SharedCursor:
                     # the original point until its up or an abort releases it.
                     if not _held_buttons or _input_paused.is_set():
                         self.disarm_if_idle()
+                    elif self.hold_deadline is None:
+                        # Older mouse_action(down) clients also need a dead-man timer.
+                        self.hold_deadline = time.perf_counter() + 30
 
     def disarm_if_idle(self):
         global _cursor_watch
         with _input_lock:
             if not self.busy and _cursor_watch is self:
                 self.expected = None
+                self.hold_deadline = None
                 _cursor_watch = None
 
     def poll(self):
@@ -750,6 +755,24 @@ class SharedCursor:
                 return
             if moved or buttons_changed:
                 self.abort("human_intervention")
+            elif self.hold_deadline is not None and time.perf_counter() >= self.hold_deadline:
+                self.abort("button_hold_timeout")
+
+
+def pointer_status():
+    with _input_lock:
+        deadline = _cursor_watch.hold_deadline if _cursor_watch else None
+        return dict(held_buttons=sorted(_held_buttons),
+                    hold_remaining_ms=max(0, int((deadline-time.perf_counter())*1000)) if deadline else 0)
+
+
+def bound_button_hold(milliseconds):
+    with _input_lock:
+        _check_latch()
+        if not _cursor_watch or not _held_buttons or not 1 <= milliseconds <= 30000:
+            raise ValueError("A bounded hold requires an active shared button.")
+        _cursor_watch.hold_deadline = time.perf_counter() + milliseconds/1000
+
 
 
 def mouse_button_event(button: str, state: str, abort_check: Any = None) -> None:
@@ -786,6 +809,8 @@ def mouse_button_event(button: str, state: str, abort_check: Any = None) -> None
             return
         _inject([_mouse_input(0, 0, flag, data)])
         (_held_buttons.add if state == "down" else _held_buttons.discard)(btn)
+        if not _held_buttons and _cursor_watch:
+            _cursor_watch.hold_deadline = None
 
 
 def _key_event(vk: int, down: bool, abort_check: Any = None) -> None:

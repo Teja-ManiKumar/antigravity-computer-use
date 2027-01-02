@@ -1,6 +1,6 @@
 [project]
 name = "antigravity-computer-use"
-version = "0.8.0"
+version = "0.10.0"
 description = "Local Windows 10/11 desktop control MCP server for Antigravity (screenshots, UI Automation, input, windows, clipboard, overlay, emergency stop)."
 requires-python = ">=3.12,<3.14"
 dependencies = [

@@ -15,6 +15,8 @@ import win_core
 import catalog
 import dialogs
 import labels
+import navigation
+from desktop_mouse import DesktopMouse, Space, live_info
 from delivery import Output
 from window_capture import capture_window, close_capture
 from window_session import WindowSession
@@ -297,6 +299,21 @@ def ocr_find(state_id: str, text: str, region: list[int] | None = None,
 
 
 @mcp.tool(structured_output=False)
+def viewport_action(
+    state_id: str, screenshot_id: str, profile: navigation.Profile, action: navigation.Action,
+    region: list[int], x: float, y: float,
+    x2: float | None = None, y2: float | None = None, path: list[list[float]] | None = None,
+    ticks: int = 0, duration_ms: int = 300, timeout_ms: int = 1400,
+    restore_cursor: bool = False, include_image: bool = True,
+):
+    """Orbit, pan, zoom or select (one left click at x,y) in a 3D viewport. Requires foreground get_window_state with pointer_mode=system and screenshot. Profile selects a known navigation keymap. Use a measured region=[left,top,width,height] and full current image pixels. Drag from x,y to x2,y2 for orbit, pan or Unreal zoom. Other zoom takes signed wheel ticks (+up). Returns a crop and evidence of visible change and settling only. Inspect results before further input. Never replay automatically."""
+    args = locals().copy()
+    send = args.pop("include_image")
+    output = Output(None,send,region if send else None,False,session.require(state_id))
+    return _with_output(output,navigation.navigate,session,**args)
+
+
+@mcp.tool(structured_output=False)
 def window_batch(state_id: str, steps: list[dict[str, Any]], screenshot_id: str | None = None,
                  recheck_ms: int = 0, observe_region: list[int] | None = None,
                  changed_region_crop: bool = False, include_image: bool = True, save_to: str | None = None):
@@ -335,6 +352,7 @@ def desktop_status() -> str:
             "virtual_screen": win_core.get_virtual_screen(),
             "monitors": win_core.list_monitors(),
             "cursor": [cx, cy],
+            **win_core.pointer_status(),
             "foreground_window": fg_info,
             "overlay_enabled": overlay.enabled,
             "safety": safety.status(),
@@ -695,6 +713,63 @@ def element_action(
 
 
 @mcp.tool(structured_output=False)
+def desktop_mouse(
+    steps: list[dict[str, Any]] | None = None,
+    coord_space: Space | None = None,
+    screenshot_id: str | None = None,
+    include_screenshot: bool | None = None,
+    region: list[int] | None = None,
+    max_dim: int = 1440,
+    grid: bool = False,
+    settle_ms: int = 70,
+    restore_cursor: bool = False,
+    keep_down_ms: int = 0,
+) -> list[TextContent | ImageContent]:
+    """Freeform shared Windows mouse across apps, taskbar, menus and window borders. Omit steps to see the desktop. Pass screenshot.id as screenshot_id for image pixels. Otherwise use physical screen coordinates. A step can override coord_space with relative (physical offsets) or normalized (0–1 image). Steps use action, x,y and optional target_hwnd. Supports move/hover via path=[[x,y],...], click, double_click, right_click, middle_click, hold, down, up, scroll, drag to x2,y2 via path with optional drop_hwnd, draw with strokes=[[[x,y],...]], key_down/key_up with key=ctrl, shift or alt, wait(duration_ms) and release. Button left/right/middle/x1/x2. Optional duration_ms, modifiers, click_count, dx/dy notches or scroll_x/scroll_y units. Balance holds in one call or set keep_down_ms=100–30000 to inspect while pressed. Request include_screenshot=true for final pixels. Stop on human_intervention. Never replay."""
+    safety.check()
+    if not 320 <= max_dim <= 4096 or not 0 <= settle_ms <= 5000:
+        raise ValueError("Use max_dim 320–4096 and settle_ms 0–5000.")
+    area = None
+    if region is not None:
+        if len(region)!=4 or min(region[2:])<1:
+            raise ValueError("region requires physical [left,top,width,height].")
+        area = dict(zip(("left","top","width","height"),region))
+        vs = win_core.get_virtual_screen()
+        if (region[0]<vs["left"] or region[1]<vs["top"] or
+                region[0]+region[2]>vs["right"] or region[1]+region[3]>vs["bottom"]):
+            raise ValueError("region outside the virtual desktop.")
+    observe = steps is None
+    if observe and (keep_down_ms or restore_cursor or screenshot_id is not None):
+        raise ValueError("Use steps for input options. Omit screenshot_id for a new observation.")
+    capture = observe if include_screenshot is None else include_screenshot
+    if grid or area:
+        if include_screenshot is False:
+            raise ValueError("grid and region require a screenshot.")
+        capture = True
+    data = {"ok":True} if observe else DesktopMouse(session).run(
+        steps,coord_space,screenshot_id,keep_down_ms,restore_cursor)
+    if data.get("paused"):
+        return _response(data,None)
+    if not observe and capture:
+        from pointer import _wait
+        _wait(settle_ms/1000,safety.check)
+    data.update(live_info())
+    if not capture:
+        return _response(data,None)
+    session.discard()
+    try:
+        raw,fmt,tf = screen.capture(region=area,max_dim=max_dim,show_cursor=True,grid=grid,grid_space="image")
+    except Exception as exc:
+        screen.invalidate()
+        if observe:
+            raise
+        data.update(capture_error=type(exc).__name__,next="Reobserve the desktop. Do not replay input.")
+        return _response(data,None)
+    data.update(screenshot=tf,cursor_image=screen.image_point(tf,*tf["cursor_screen"]))
+    return _response(data,(raw,fmt))
+
+
+@mcp.tool(structured_output=False)
 def mouse_action(
     action: str,
     x: float | None = None,
@@ -710,8 +785,35 @@ def mouse_action(
     duration_ms: int | None = None,
     include_screenshot: bool = False,
     screenshot_id: str | None = None,
+    path: list[list[float]] | None = None,
+    strokes: list[list[list[float]]] | None = None,
+    scroll_x: int = 0,
+    scroll_y: int = 0,
+    hold_before_ms: int = 0,
+    restore_cursor: bool = False,
 ) -> list[TextContent | ImageContent]:
-    """Moves the shared Windows cursor. Prefer get_window_state + window_action for the independent mouse or drawing. Supports move, hover, hold, click, double_click, right_click, middle_click, down, up, drag, scroll with coord_space='screen' or 'image'."""
+    """One shared mouse move, hover, hold, click, double_click, right_click, middle_click, down, up, drag, draw or scroll. Use desktop_mouse for full freeform sequences across apps. Path, strokes, relative or normalized motion and raw wheel units use the desktop engine. Independent pointer uses window_action."""
+    space = coord_space.strip().lower()
+    if (path is not None or strokes is not None or action.strip().lower()=="draw"
+            or scroll_x or scroll_y or hold_before_ms or restore_cursor or space in ("relative","normalized")):
+        step = dict(action=action,button=button)
+        values = dict(x=x,y=y,x2=x2,y2=y2,path=path,strokes=strokes,modifiers=modifiers,
+                      duration_ms=duration_ms,hold_before_ms=hold_before_ms or None,
+                      click_count=clicks if clicks!=1 else None,dx=dx or None,dy=dy or None,
+                      scroll_x=scroll_x or None,scroll_y=scroll_y or None)
+        step.update({k:v for k,v in values.items() if v is not None})
+        if screenshot_id and space=="screen":
+            raise ValueError("Use image or normalized coordinates with a desktop screenshot_id.")
+        # Legacy down/move/up may cross calls. Preserve that composition for
+        # paths and relative motion, with the same bounded idle hold.
+        held = set(win_core.pointer_status()["held_buttons"])
+        if action.strip().lower()=="down":
+            held.add(button.lower())
+        elif action.strip().lower()=="up":
+            held.discard(button.lower())
+        return desktop_mouse(steps=[step], coord_space=space, screenshot_id=screenshot_id,
+                             include_screenshot=include_screenshot, restore_cursor=restore_cursor,
+                             keep_down_ms=30000 if held else 0)
     return _shared_call(_mouse, action, x, y, x2, y2, button, clicks, dx, dy, modifiers, coord_space,
                   duration_ms, include_screenshot, screenshot_id)
 
@@ -1039,7 +1141,7 @@ def control_state(
         return _json({"logs": safety.recent_logs(log_limit), "log_path": safety.status()["log_path"]})
     elif act != "status":
         raise ValueError(f"Unsupported action: {action!r}")
-    return _json({"safety": safety.status(), "overlay_enabled": overlay.enabled})
+    return _json({"safety": safety.status(), "overlay_enabled": overlay.enabled, **win_core.pointer_status()})
 
 
 if __name__ == "__main__":

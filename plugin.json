@@ -1,8 +1,8 @@
 {
   "name": "computer-use",
   "displayName": "Computer Use",
-  "version": "0.8.0",
-  "description": "Operate Windows apps with independent or shared input, guarded file dialogs, OCR menu actions, native zoom, small panel captures, sketching and touch.",
+  "version": "0.10.0",
+  "description": "Use a freeform shared mouse across Windows apps, drag and drop, draw, resize windows and open menus. Includes guarded 3D viewport navigation, an independent background pointer, OCR, touch and file dialogs.",
   "author": {
     "name": "Teja-ManiKumar",
     "url": "https://github.com/Teja-ManiKumar"
@@ -14,8 +14,8 @@
   },
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
+    "Use the shared desktop mouse to drag the selected item to the visible destination app and verify the drop. Pause if I take over.",
     "Use your own pointer to sketch a sailboat in the selected blank canvas and verify the drawing without moving my cursor",
-    "Use the shared mouse to calculate 7 + 5 in Calculator and verify the display",
-    "Inspect one app window, zoom in on its controls and report what you see without clicking"
+    "Use the shared mouse to orbit the model in the active Blender viewport and verify the view settled without editing the model."
   ]
 }

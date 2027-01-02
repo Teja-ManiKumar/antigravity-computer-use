@@ -1,0 +1,420 @@
+"""Shared desktop pointer. Compile the entire motion before sending Windows input."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import time
+from typing import Literal
+
+from PIL import ImageChops, ImageStat
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pywintypes import error as Win32Error
+from win32process import GetWindowThreadProcessId
+
+import dialogs
+import win_core as win
+from pointer import ACTIONS, BUTTONS, MODIFIERS, Gesture, modifiers_down, _wait
+from safety import HumanIntervention, EmergencyStopError
+from screen_engine import ScreenEngine
+
+Space = Literal["screen", "image", "normalized", "relative"]
+
+
+class Step(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    action: str
+    coord_space: Space | None = None
+    x: float | None = None
+    y: float | None = None
+    x2: float | None = None
+    y2: float | None = None
+    path: list[list[float]] | None = Field(None, max_length=8192)
+    strokes: list[list[list[float]]] | None = Field(None, max_length=128)
+    button: str = "left"
+    click_count: int = 1
+    modifiers: list[str] | None = None
+    key: str | None = None
+    duration_ms: int | None = None
+    hold_before_ms: int = 0
+    dx: int = 0
+    dy: int = 0
+    scroll_x: int = 0
+    scroll_y: int = 0
+    target_hwnd: int | None = None
+    drop_hwnd: int | None = None
+
+
+@dataclass
+class Operation:
+    index: int
+    step: Step
+    points: list
+    gesture: Gesture | None = None
+    source: tuple | None = None
+    drop: tuple | None = None
+
+
+def hit(point):
+    child = win.user32.WindowFromPoint(win.POINT(*point))
+    root = win.user32.GetAncestor(child, 2) if child else None
+    if not root:
+        raise ValueError("No visible window under this point.")
+    return int(root), GetWindowThreadProcessId(root)[1]
+
+
+def live_info():
+    cursor = win.get_cursor_pos()
+    data = dict(
+        cursor=list(cursor), foreground_hwnd=win.user32.GetForegroundWindow(), **win.pointer_status()
+    )
+    try:
+        hwnd, pid = hit(cursor)
+        data.update(under_cursor_hwnd=hwnd, under_cursor_pid=pid)
+    except (ValueError, OSError, Win32Error):
+        pass
+    return data
+
+
+def check_patches(tf, old, points):
+    """Recheck intended presses against the undecorated desktop, before any event."""
+    if not points:
+        return
+    left, top = tf["origin_x"], tf["origin_y"]
+    w, h = tf["src_width"], tf["src_height"]
+    new = ScreenEngine.preview(ScreenEngine.grab(left, top, w, h))
+    if new.size != old.size:
+        raise ValueError("Desktop size changed. Observe again.")
+    delta = ImageChops.difference(old, new)
+    for x, y in points:
+        i, j = int((x - left + 0.5) * old.width / w), int((y - top + 0.5) * old.height / h)
+        box = (max(0, i - 16), max(0, j - 12), min(old.width, i + 17), min(old.height, j + 13))
+        if ImageStat.Stat(delta.crop(box)).mean[0] > 12:
+            raise ValueError("Desktop pixels changed at a target. Observe again before pressing.")
+
+
+class DesktopMouse:
+    def __init__(self, session):
+        self.session = session
+        self.screen = session.screen
+        self.safety = session.safety
+        self.identities = set()
+        self.monitors = win.list_monitors()
+        self.layout = ScreenEngine.layout_key(self.monitors)
+        self.origin = None
+        self.next_layout = 0.0
+        self.reference = self.tf = None
+        self.patches = set()
+        self.distance = self.duration = self.vertices = 0
+        self.completed = 0
+        self.index = 0
+
+    def _check_layout(self, force=False):
+        self.safety.check()
+        now = time.perf_counter()
+        if force or now >= self.next_layout:
+            if self.layout != self.screen.layout_key():
+                raise ValueError("Display layout changed. Reobserve the desktop.")
+            self.next_layout = now + 0.1
+
+    def _allow(self, identity):
+        hwnd, pid = identity
+        if identity not in self.identities:
+            target = win.resolve_window(hwnd=hwnd)
+            if target["pid"] != pid or not target["enabled"] or not target["is_visible"]:
+                raise ValueError("Desktop target is disabled, hidden or replaced.")
+            win.check_integrity(target)
+            dialogs.guard(hwnd)
+            self.identities.add(identity)
+        elif not win.user32.IsWindowEnabled(hwnd):
+            raise ValueError("Desktop target is disabled. Inspect its dialog.")
+
+    def _guard(self, point, pin=None, expected=None):
+        self._check_layout()
+        identity = hit(point)
+        if (pin is not None and identity[0] != pin) or (expected and identity != expected):
+            raise ValueError("Desktop target changed or target_hwnd does not match. Observe again.")
+        self._allow(identity)
+        return identity
+
+    def _map(self, pair, space, base):
+        if len(pair) != 2 or None in pair:
+            raise ValueError("Use a complete [x,y] pair.")
+        x, y = pair
+        if space in ("image", "normalized"):
+            if self.tf is None:
+                raise ValueError("Image points require the current desktop screenshot_id.")
+            if space == "normalized":
+                if not (0 <= x <= 1 and 0 <= y <= 1):
+                    raise ValueError("Normalized coordinates must lie within 0–1.")
+                x, y = x * (self.tf["img_width"] - 1), y * (self.tf["img_height"] - 1)
+            x, y = self.screen.project(self.tf, x, y)
+        else:
+            x, y = round(x), round(y)
+            if space == "relative":
+                x, y = x + base[0], y + base[1]
+        if not any(
+            b["left"] <= x < b["right"] and b["top"] <= y < b["bottom"]
+            for b in (m["bounds"] for m in self.monitors)
+        ):
+            raise ValueError("Point outside the physical displays.")
+        if self.tf and self.screen.image_point(self.tf, x, y) is None:
+            raise ValueError("Point outside the supplied desktop screenshot.")
+        return x, y
+
+    def _step(self, i, s, space, cursor, buttons, keys):
+        fields = s.model_fields_set - {"action"}
+        action = s.action = s.action.strip().lower()
+        s.button = s.button.lower()
+        if action in ("key_down", "key_up", "wait", "release"):
+            if action == "wait":
+                if fields != {"duration_ms"} or s.duration_ms is None or not 0 <= s.duration_ms <= 6000:
+                    raise ValueError("wait takes only duration_ms in 0–6000.")
+                self.duration += s.duration_ms
+            elif action == "release":
+                if fields:
+                    raise ValueError("release takes no other fields.")
+                keys.clear()
+                buttons.clear()
+            else:
+                if fields != {"key"} or (s.key or "").lower() not in MODIFIERS:
+                    raise ValueError("key_down/up require key=ctrl, shift or alt.")
+                vk = MODIFIERS[s.key.lower()]
+                if (vk in keys) == (action == "key_down"):
+                    raise ValueError("Unpaired or duplicate modifier.")
+                (keys.add if action == "key_down" else keys.remove)(vk)
+            return [Operation(i, s, [cursor])]
+        if action not in ACTIONS | {"down", "up"}:
+            raise ValueError("Unknown desktop mouse action.")
+        if s.button not in BUTTONS:
+            raise ValueError("Use left, middle, right, x1 or x2.")
+        allowed = {"x", "y", "coord_space", "target_hwnd", "button"}
+        if action not in ("down", "up"):
+            allowed |= {"duration_ms", "modifiers"}
+        if action == "click":
+            allowed.add("click_count")
+        if action == "scroll":
+            allowed |= {"dx", "dy", "scroll_x", "scroll_y"}
+        if action in ("move", "hover", "drag"):
+            allowed.add("path")
+        if action == "drag":
+            allowed |= {"x2", "y2", "drop_hwnd", "hold_before_ms"}
+        if action == "draw":
+            allowed -= {"x", "y"}
+            allowed.add("strokes")
+        if fields - allowed:
+            raise ValueError(f"Unexpected field for {action}: {sorted(fields - allowed)[0]}.")
+        if len(s.path or []) + sum(map(len, s.strokes or [])) > 8192 - self.vertices:
+            raise ValueError("Split the path. Limit 8192 vertices per call.")
+        space = s.coord_space or space
+
+        def point(pair):
+            return self._map(pair, space, cursor)
+
+        xy = point([s.x, s.y]) if s.x is not None or s.y is not None else None
+        path = [point(p) for p in s.path or []]
+        if action in ("move", "hover"):
+            route = [cursor, *path] + ([xy] if xy else [])
+            if len(route) < 2:
+                raise ValueError("move requires x,y or path.")
+            lines = [route]
+        elif action == "drag":
+            if s.x2 is not None or s.y2 is not None:
+                path.append(point([s.x2, s.y2]))
+            if not path:
+                raise ValueError("drag requires x2,y2 or a path ending at the drop point.")
+            lines = [[xy or cursor, *path]]
+        elif action == "draw":
+            if not s.strokes or len(s.strokes) > 128 or any(len(row) < 2 for row in s.strokes):
+                raise ValueError("draw requires 1–128 strokes, each with two or more points.")
+            lines = [[point(p) for p in row] for row in s.strokes]
+        else:
+            lines = [[xy or cursor]]
+
+        g = None
+        if action in ("down", "up"):
+            if (s.button in buttons) == (action == "down"):
+                raise ValueError("Unpaired or duplicate button event.")
+            (buttons.add if action == "down" else buttons.remove)(s.button)
+        else:
+            g = Gesture.parse(
+                action,
+                s.button,
+                s.click_count,
+                s.modifiers,
+                s.dx,
+                s.dy,
+                s.scroll_x,
+                s.scroll_y,
+                s.duration_ms,
+                s.hold_before_ms,
+            )
+            if g.kind not in ("move", "scroll") and g.button in buttons:
+                raise ValueError("Button already down. Use move or up.")
+            if keys.intersection(g.modifiers):
+                raise ValueError("Modifier already down.")
+            self.duration += (g.duration_ms * g.count + g.hold_before_ms) * len(lines)
+        ops = []
+        for line in lines:
+            self.vertices += len(line)
+            self.distance += sum(math.dist(a, b) for a, b in zip(line, line[1:]))
+            if self.vertices > 8192 or self.distance > 128000 or self.duration > 30000:
+                raise ValueError(
+                    "Split long paths at a release. Maximum 8192 vertices, 128000 pixels and 30 s."
+                )
+            op = Operation(i, s, line, g)
+            if action in ("move", "hover"):
+                if s.target_hwnd is not None:
+                    op.drop = self._guard(line[-1], s.target_hwnd)
+            else:
+                if self.tf and self.screen.image_point(self.tf, *line[0]) is None:
+                    raise ValueError("Current cursor outside screenshot. Supply x and y.")
+                op.source = self._guard(line[0], s.target_hwnd)
+                if self.tf and action != "up":
+                    self.patches.add(line[0])
+                if action == "drag":
+                    drop = self._guard(line[-1], s.drop_hwnd)
+                    if s.drop_hwnd is not None:
+                        op.drop = drop
+                        if self.tf:
+                            self.patches.add(line[-1])
+            ops.append(op)
+        return ops
+
+    def plan(self, steps, coord_space, screenshot_id, keep_down_ms, restore_cursor):
+        if not 1 <= len(steps) <= 128:
+            raise ValueError("Use 1–128 desktop steps.")
+        if screenshot_id is not None:
+            self.tf, self.reference = self.screen.desktop_reference(screenshot_id)
+            self.screen.check_layout(self.tf)
+        space = coord_space or ("image" if self.tf else "screen")
+        buttons = set(win.pointer_status()["held_buttons"])
+        keys = set()
+        cursor = self.origin
+        ops = []
+        for i, fields in enumerate(steps):
+            try:
+                s = Step.model_validate(fields)
+                part = self._step(i, s, space, cursor, buttons, keys)
+                cursor = part[-1].points[-1]
+                ops.extend(part)
+            except ValidationError as exc:
+                field = ".".join(map(str, exc.errors()[0]["loc"]))
+                raise ValueError(f"Invalid desktop step {i} field {field}.") from None
+            except ValueError as exc:
+                raise ValueError(f"Desktop step {i}. {exc}") from None
+        if self.duration > 30000:
+            raise ValueError("Limit requested timing to 30000 ms.")
+        if keys:
+            raise ValueError("Unpaired modifier. Release keys within the same call.")
+        if buttons and not keep_down_ms:
+            raise ValueError("Unpaired button. Add an up or request keep_down_ms for a bounded hold.")
+        if keep_down_ms and (not buttons or restore_cursor or not 100 <= keep_down_ms <= 30000):
+            raise ValueError(
+                "keep_down_ms requires a held button, 100–30000 ms and no cursor restoration."
+            )
+        if self.tf:
+            check_patches(self.tf, self.reference, self.patches)
+        return ops
+
+    def _keyboard_guard(self):
+        self._check_layout()
+        foreground = win.resolve_window()
+        self._allow((foreground["hwnd"], foreground["pid"]))
+
+    def _perform(self, op):
+        s, g, points = op.step, op.gesture, op.points
+        start, end = points[0], points[-1]
+
+        def guard(p):
+            self._guard(p, expected=op.source if p == start else op.drop if p == end else None)
+
+        def at_start():
+            guard(start)
+            if win.get_cursor_pos() != start:
+                raise ValueError("Pointer moved before input. Reobserve.")
+
+        if g and g.modifiers:
+            self._keyboard_guard()
+        if s.action == "release":
+            win.release_all_modifiers_and_buttons()
+        elif s.action == "wait":
+            _wait(s.duration_ms / 1000, self._check_layout)
+        elif s.action in ("key_down", "key_up"):
+            win._key_event(MODIFIERS[s.key.lower()], s.action == "key_down", self._keyboard_guard)
+        elif s.action in ("down", "up"):
+            guard(start)
+            if win.get_cursor_pos() != start:
+                win.move_mouse(*start, abort_check=lambda: guard(start))
+            at_start()
+            win.mouse_button_event(s.button, s.action, at_start)
+        elif g.kind == "move":
+            with modifiers_down(g.modifiers, self._keyboard_guard):
+                if len(points) == 2 and not g.duration_ms and not win.pointer_status()["held_buttons"]:
+                    guard(end)
+                    win.move_mouse(*end, abort_check=lambda: guard(end), precise=True)
+                else:
+                    for p in g.samples(points, precise=True):
+                        win.move_mouse(*p, abort_check=lambda: guard(p), precise=True)
+                guard(end)
+                if win.get_cursor_pos() != end:
+                    raise ValueError("Pointer missed the requested endpoint.")
+        else:
+            g.perform(points, guard, precise=True)
+
+    def run(self, steps, coord_space, screenshot_id, keep_down_ms, restore_cursor):
+        started = time.perf_counter()
+        try:
+            with self.safety.shared_input():
+                # Bind relative motion to the position recorded by the shared watcher.
+                self.origin = win.get_cursor_pos()
+                retain_buttons = False
+                try:
+                    ops = self.plan(steps, coord_space, screenshot_id, keep_down_ms, restore_cursor)
+                    self.session.discard()
+                    self.screen.invalidate()
+                    self._check_layout(True)
+                    error = self._dispatch(ops, keep_down_ms, restore_cursor)
+                    if error:
+                        return error
+                    retain_buttons = bool(keep_down_ms)
+                finally:
+                    # Also release a previous split hold if its continuation was invalid.
+                    if not retain_buttons:
+                        win.release_all_modifiers_and_buttons()
+        except HumanIntervention as stop:
+            self.session.forget()
+            return dict(stop.report(), completed=self.completed, stopped_at=self.index)
+        self.safety.log("desktop_mouse", dict(steps=self.completed, vertices=self.vertices))
+        result = dict(
+            ok=True, completed=self.completed, elapsed_ms=round((time.perf_counter() - started) * 1000)
+        )
+        if restore_cursor:
+            result["cursor_restored"] = win.get_cursor_pos() == self.origin
+        return result
+
+    def _dispatch(self, ops, keep_down_ms, restore_cursor):
+        try:
+            for n, op in enumerate(ops):
+                self.index = op.index
+                self._perform(op)
+                if n + 1 == len(ops) or ops[n + 1].index != op.index:
+                    self.completed += 1
+            if restore_cursor:
+                self._check_layout(True)
+                win.move_mouse(*self.origin, abort_check=self.safety.check)
+            if keep_down_ms:
+                win.bound_button_hold(keep_down_ms)
+            return None
+        except EmergencyStopError:
+            raise
+        except Exception as exc:
+            self.safety.check()
+            return dict(
+                ok=False,
+                reason="desktop_input_interrupted",
+                error=str(exc),
+                stopped_at=self.index,
+                completed=self.completed,
+                next="Inspect the desktop. Partial input may have reached an app. Do not replay.",
+            )

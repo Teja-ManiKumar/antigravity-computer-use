@@ -163,7 +163,7 @@ async def main():
             async with ClientSession(read, write) as client:
                 await client.initialize()
                 names = {t.name for t in (await client.list_tools()).tools}
-                assert len(names) == 28 and {"file_dialog_open","file_dialog_save","ocr_find","capture_burst","list_apps","get_window_state","window_action","window_batch",
+                assert len(names) == 30 and {"viewport_action","desktop_mouse","file_dialog_open","file_dialog_save","ocr_find","capture_burst","list_apps","get_window_state","window_action","window_batch",
                                              "verify_window","zoom","session_info"} <= names
                 print("MCP tools", len(names))
                 with Fixture() as f:

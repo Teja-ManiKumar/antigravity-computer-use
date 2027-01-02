@@ -103,7 +103,7 @@ class Gesture:
             yield tuple(a-b for a,b in zip(current, previous))
             previous = current
 
-    def perform(self, points, guard):
+    def perform(self, points, guard, *, precise=False):
         """guard(point) validates the current target and its hit-test at physical pixels."""
         for point in points:
             guard(point)
@@ -132,40 +132,40 @@ class Gesture:
             if self.kind in ("drag", "draw"):
                 with button_down(self.button, at_start):
                     _wait(max(.006, self.hold_before_ms / 1000), at_start)
-                    self._trace(points, guard)
+                    self._trace(points, guard, precise=precise)
                 return
             for i in range(self.count):
                 if i:
                     _wait(.043, at_start)
                 with button_down(self.button, at_start):
-                    if self.kind == "hold":
+                    if self.kind == "hold" or (precise and self.duration_ms):
                         _wait(self.duration_ms / 1000, at_start)
                     else:
                         time.sleep(.016)
 
-    def samples(self, points, *, independent=False):
+    def samples(self, points, *, independent=False, precise=False, paced=True):
         """Pace the polyline by distance and retain every supplied vertex."""
         lengths = [math.dist(p, q) for p, q in zip(points, points[1:])]
         total = sum(lengths) or 1
         deadline = time.perf_counter()
         for a, b, length in zip(points, points[1:], lengths):
             ms = self.duration_ms * length / total
-            spacing = 4 if independent or self.kind == "draw" else 36
+            spacing = 4 if precise or independent or self.kind == "draw" else 36
             steps = max(1, math.ceil(ms / 9), math.ceil(length / spacing))
             for i in range(1, steps + 1):
                 deadline += ms / (1000 * steps)
                 remaining = deadline - time.perf_counter()
-                if remaining > 0:
+                if paced and remaining > 0:
                     time.sleep(remaining)
                 yield tuple(round(x + (y-x)*i/steps) for x, y in zip(a, b))
 
-    def _trace(self, points, guard):
+    def _trace(self, points, guard, *, precise=False):
         last = points[0]
-        for p in self.samples(points):
+        for p in self.samples(points, precise=precise):
             guard(p)
             if win.get_cursor_pos() != last:
                 raise RuntimeError("Pointer moved during drag. Check the target.")
-            last = win.move_mouse(*p, abort_check=lambda: guard(p), precise=self.kind == "draw")
+            last = win.move_mouse(*p, abort_check=lambda: guard(p), precise=precise or self.kind == "draw")
             if last != p:
                 # Accept minor OS rounding only after rechecking the true destination.
                 guard(last)

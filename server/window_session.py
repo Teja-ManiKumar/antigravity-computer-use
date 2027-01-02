@@ -480,13 +480,15 @@ class WindowSession:
                 time.sleep(.045)
         raise ValueError("Content at this point changed. Observe again or target an accessible element.")
 
-    def _dispatch(self, obs, gesture, paths, via):
+    def _dispatch(self, obs, gesture, paths, via, *, viewport_child=None):
         win = obs.window
         independent = obs.options["pointer_mode"] == "independent"
         local = WindowPointer(win, lambda: self._check(obs, True), self.overlay) if independent else None
         def guard(point):
             self._check(obs)
             win_core.check_target(win["hwnd"], win["pid"], point)
+            if viewport_child and win_core.user32.WindowFromPoint(win_core.POINT(*point)) != viewport_child:
+                raise RuntimeError("Viewport control changed. Observe again.")
 
         # Reject invalid batches before the first press. Keep each stroke on its starting control.
         targets = []
@@ -513,9 +515,9 @@ class WindowSession:
                 local.perform(gesture, points, target, previous[1] if previous and previous[2] == target else None)
                 self.local_pointer = win, points[-1], target
             else:
-                gesture.perform(points, guard)
+                gesture.perform(points, guard, precise=bool(viewport_child))
         end = paths[-1][-1]
-        if not local:
+        if not local and not viewport_child:
             self.overlay.flash_point(*end, label=gesture.kind, duration_ms=280)
         result = {"action": gesture.kind, "via": "mouse" if via == "element" else via,
                   "cursor": list(end if local else win_core.get_cursor_pos())}

@@ -9,6 +9,7 @@ import os
 import secrets
 import math
 import threading
+import time
 from typing import Any
 
 import mss
@@ -31,6 +32,8 @@ class ScreenEngine:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._last_transform: dict[str, Any] | None = None
+        self._desktop_reference = None
+        self._captured = 0.
 
     @staticmethod
     def layout_key(monitors=None):
@@ -54,6 +57,22 @@ class ScreenEngine:
     def invalidate(self) -> None:
         with self._lock:
             self._last_transform = None
+            self._desktop_reference = None
+
+    @staticmethod
+    def preview(img):
+        reference = img.convert("L")
+        reference.thumbnail((1600,1600), Image.Resampling.BILINEAR)
+        return reference
+
+    def desktop_reference(self, screenshot_id):
+        with self._lock:
+            tf = self._last_transform
+            if not tf or tf["id"] != screenshot_id or time.monotonic()-self._captured > 120:
+                raise ValueError("Stale desktop screenshot_id. Observe with desktop_mouse again.")
+            if tf["hwnd"] or self._desktop_reference is None:
+                raise ValueError("Use a desktop screenshot_id. For a window image use window_action.")
+            return tf, self._desktop_reference
 
     def map_point(self, x: int | float, y: int | float, coord_space: str = "screen",
                   screenshot_id: str | None = None) -> tuple[int, int]:
@@ -200,11 +219,14 @@ class ScreenEngine:
         if min(width, height) <= 0:
             raise ValueError("Capture box does not intersect the desktop.")
 
+        img = self.grab(left, top, width, height)
+        return self.encode(img, left, top, max_dim, fmt, quality, show_cursor, grid, grid_step, save_path, grid_space=grid_space)
+
+    @staticmethod
+    def grab(left, top, width, height):
         with mss.mss() as sct:
             shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
-        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-
-        return self.encode(img, left, top, max_dim, fmt, quality, show_cursor, grid, grid_step, save_path, grid_space=grid_space)
+        return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
     def encode(self, img: Image.Image, left: int, top: int, max_dim: int = 1600, fmt: str = "png",
                quality: int = 85, show_cursor: bool = False, grid: bool = False,
@@ -212,6 +234,7 @@ class ScreenEngine:
                window: dict | None = None, remember: bool = True, grid_space="screen", encode_pixels=True) -> tuple[bytes, str, dict]:
         cursor_x, cursor_y = get_cursor_pos()
         src_w, src_h = img.size
+        reference = self.preview(img) if not window and remember else None
         scale = 1.0
         img_w,img_h = src_w,src_h
         if max_dim and max_dim > 0 and max(src_w, src_h) > max_dim:
@@ -300,4 +323,6 @@ class ScreenEngine:
         if remember:
             with self._lock:
                 self._last_transform = transform
+                self._desktop_reference = reference
+                self._captured = time.monotonic()
         return raw_bytes, out_fmt, transform

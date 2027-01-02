@@ -9,18 +9,20 @@ if "--pad" in sys.argv:
     import site
     site.addsitedir(sys.argv[-1])
 
-from flow import tools
 from mouse_pad import MousePad, gui, wc, win_core
 
 
 async def main():
+    from flow import tools  # The child window never needs an MCP client.
     async with tools() as call:
         tag = "AGY lifecycle " + uuid.uuid4().hex
         try:
             result = await call("launch_app", command=str(Path(sys._base_executable).with_name("pythonw.exe")),
                                 args=["-B",str(Path(__file__).resolve()),"--pad",str(Path(sys.prefix)/"Lib"/"site-packages")],env={"AGY_TEST_TITLE":tag},
                                 wait_for_title=tag,detach=True,return_state=True,timeout_s=5)
-            assert result.get("state_id") and result["hwnd"]==result["window"]["hwnd"] and result["detached"]
+            details = {k: result.get(k) for k in ("pid","window_pid","hwnd","matched_by",
+                       "observation_error","detached","reason","next")}
+            assert result.get("state_id") and result["hwnd"]==result["window"]["hwnd"] and result["detached"], details
             assert "AGY_TEST_TITLE" not in str(result)
             q = dict(pid=result["pid"],process="PYTHONW.EXE",compact=True)
             hits = await call("list_windows",**q)

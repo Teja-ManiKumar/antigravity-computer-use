@@ -1,11 +1,21 @@
 ---
 name: computer-use
-description: Operate Windows desktop apps with compact accessibility state, an independent mouse, guarded clicks, drag and drop within a window, painting and sketching, keyboard input or local OCR. Use for native UI testing and desktop workflows.
+description: Operate Windows desktop apps with compact accessibility state, an independent mouse, guarded clicks, a freeform shared desktop mouse with cross-app drag and drop, painting and sketching, keyboard input or local OCR. Use for native UI testing and desktop workflows.
 ---
 
 # Computer Use on Windows
 
 Use the computer-use-win tools. Keep replies small and inspect the result of every meaningful action.
+
+## Freeform desktop mouse
+
+Use desktop_mouse directly for an authorized shared desktop task, including crossing apps, moving and resizing windows, navigating popups, drawing, and arbitrary held-button paths. No window selection or pointer_mode is needed. Use the independent window workflow when the user wants to keep using their cursor.
+
+1. Call desktop_mouse() or limit the physical capture with region=[left,top,width,height]. Read screenshot.id, cursor_image, foreground_hwnd and under_cursor_hwnd. A status-only call uses include_screenshot=false.
+2. Supply that screenshot_id once and use measured image points. For example, on a verified viewport, desktop_mouse(screenshot_id=id, steps=[{"action":"down","button":"middle","x":320,"y":210},{"action":"move","path":[[360,220],[405,180],[448,214]],"duration_ms":310},{"action":"up","button":"middle"}], include_screenshot=true). Replace all sample coordinates with points from the current image. Add key_down and key_up with key="shift", "ctrl" or "alt" for a held modifier. A wait step takes duration_ms.
+3. Use drag with x,y, optional path, x2,y2 and optional target_hwnd and drop_hwnd to transfer between two visible apps. Use draw with strokes=[[[x,y],[x,y],...],...] for a sketch. For scrolling, scroll_y is positive down and scroll_x positive right in wheel units. Use 120 per notch. For a menu, right_click with include_screenshot=true, inspect the popup and click the item using the new screenshot_id. Confirm results visually. Input delivery alone cannot verify application behavior.
+4. Skip intermediate images for predictable motion. Each relative offset is physical and measured from the cursor at the beginning of that step. Without screenshot_id the default is physical screen coordinates. Normalized points use the current desktop image. Never mix window and desktop IDs.
+5. Finish with up in the same call. Only to inspect a held interaction, request keep_down_ms=10000 with a down, then finish promptly with up or release. Check held_buttons and hold_remaining_ms. A timeout releases and pauses. Never auto-resume. Do not restore the cursor during a hold. Stop on partial failure and inspect before proceeding. Keep file dialogs on their verified helpers.
 
 ## Find one window
 
@@ -15,7 +25,7 @@ An independent mouse can work inside a compatible visible window even when anoth
 
 ## Who controls the mouse
 
-Prefer pointer_mode="independent" for compatible background windows or when the user wants the real cursor left alone. For explicit shared control, start with get_window_state(hwnd=..., pointer_mode="system", activate=true). During shared actions or batches, external movement over three physical pixels or a sampled mouse button mismatch pauses control and releases server-held inputs. Human takeover is automatic. Resume is manual.
+Prefer pointer_mode="independent" for compatible background windows or when the user wants the real cursor left alone. For shared control confined to one window, start with get_window_state(hwnd=..., pointer_mode="system", activate=true). During shared actions or batches, external movement over three physical pixels or a sampled mouse button mismatch pauses control and releases server-held inputs. Human takeover is automatic. Resume is manual.
 
 On reason="human_intervention", stop immediately. Tell the user that you yielded the mouse. Leave the pointer and focus where they are. Do not retry, switch to independent mode, dismiss a dialog, or resume on a timer. Check control_state(action="status") if needed. Only after the user explicitly says to continue, call control_state(action="resume"), select the intended window again and get a fresh observation. Check for partial effects before planning the next action. Historical IDs and earlier coordinates are invalid.
 
@@ -53,6 +63,12 @@ For a panel click, use observe_region=[x,y,width,height] or changed_region_crop=
 Filter list_windows by process, exclude_process or pid. launch_app supports executable-only env and detach. With return_state=true verify the PID match. A forwarded launch can return only a window candidate. Do not relaunch to recover a missing observation.
 
 ## Design and viewport work
+
+For authorized shared navigation use get_window_state(hwnd=..., activate=true, pointer_mode="system", goal="model", include_text=false, include_screenshot=true). Confirm the active keymap. Choose blender, unreal, onshape, solidworks, fusion360, siemens_nx or solid_edge. Inspect the active tool, document and viewport first. Avoid property fields and gizmos.
+
+Use viewport_action(state_id=latest, screenshot_id=current, profile="blender", action="orbit", region=[left,top,width,height], x=start_x, y=start_y, x2=end_x, y2=end_y). Use full-image pixels. Pan uses the same arguments. Zoom takes signed ticks (+up) without endpoints except Unreal, which uses Alt+right drag to the endpoint. Select sends one left click at x,y. Add the image_region offset to crop coordinates for the next full image action.
+
+Check viewport.changed, viewport.stable, new IDs and the actual result. Independently confirm object identity, dimensions and selection before editing. Stop on an inconclusive result. Never automatically retry or resume a paused gesture. Use ordinary window_action for a verified custom binding.
 
 1. Pin the intended main window with get_window_state(hwnd=..., goal="model", view="scout", grounding=true). Add ocr=true for labels when safe. For an empty tree, use include_text=false for the canvas. A visual target is an edge-rich region to zoom. Infer no command from its center. Inspect the tool, view and actual selectable surface.
 2. On a ribbon, pass the current state_id, screenshot.id and region to zoom. Use the native crop to pick a target, act once and inspect the returned crop. For a different panel use zoom(space="root") with the newest IDs and a rectangle measured in the original image. screenshot.root records the original dimensions, screen origin and IDs. Older IDs never authorize actions. Default space="image" nests a crop. Reobserve after layout changes.

@@ -21,7 +21,7 @@ On compatible Win32 apps, it can even draw multi-stroke sketches in a background
 
 ## What it can do
 
-Version 0.8.0 adds guarded file dialogs, OCR actions, post-input stability checks, panel captures and motion sheets. All 28 tools use the existing local server. See [design notes](DESIGN.md) for limits and coordinate rules.
+Version 0.10.0 adds 3D viewport navigation and visible response checks to the freeform mouse. All 30 tools use the existing local server. See [design notes](DESIGN.md) for limits and coordinate rules.
 
 - **Inspect small targets.** Use a low-resolution scout image, then zoom one region at native resolution. Optional grounding offers UIA centers, OCR labels and up to six edge-rich regions on sparse views. Treat visual regions as places to inspect.
 - **Work in short batches.** Send up to 16 steps with optional checks. AGY refreshes after each action and returns step results and one final observation. A failed check stops the sequence. Earlier actions stay applied.
@@ -35,9 +35,83 @@ Version 0.8.0 adds guarded file dialogs, OCR actions, post-input stability check
 - **Guarded actions:** single-use `state_id` tokens (120 s default TTL, up to 300 s), foreground/PID/class/bounds checks, hit-testing, pixel-drift checks beneath clicks, password redaction, and a replaceable UIA worker subprocess so a frozen app can't lock up the server.
 - **Instant kill switch:** double-tap `Escape` (within 450 ms) or press `Ctrl+Alt+F12` at any time to pause input and release keys/buttons pressed by the server.
 
+## 3D viewports
+
+Use `viewport_action` for a shared mouse when you know the active application keymap. It offers orbit, pan, zoom and a single left-click selection. The keymap is explicit, so a customized app can use a different convention. Check the active tool and avoid editing handles, overlays or property fields. The profile does not identify the app or guarantee a particular selection.
+
+| Profile and reference | Orbit drag | Pan drag | Zoom | Live coverage for this release |
+| --- | --- | --- | --- | --- |
+| [blender](https://docs.blender.org/manual/en/4.3/editors/3dview/navigate/navigation.html) | Middle | Shift + middle | Wheel | 4.5.9 LTS, navigation and cube selection |
+| [onshape](https://cad.onshape.com/help/Content/View/view_navigation_and_the_view_cube.htm) | Right | Middle | Wheel | Browser, view-only assembly navigation |
+| [unreal](https://dev.epicgames.com/documentation/unreal-engine/viewport-controls-in-unreal-engine) | Alt + left | Alt + middle | Alt + right drag | Input events only |
+| [solidworks](https://help.solidworks.com/2025/English/SolidWorks/Sldworks/r_Middle_Mouse_Button.htm) | Middle | Ctrl + middle | Wheel | Input events only, part or assembly profile |
+| [fusion360](https://help.autodesk.com/cloudhelp/ENU/Fusion-GetStarted/files/GUID-878489CD-3A23-4303-8450-C2F4F8E410B1.htm) | Shift + middle | Middle | Wheel | Input events only |
+| [siemens_nx](https://static.sdcpublications.com/pdfsample/978-1-63057-530-4-2-xi5uyjdthd.pdf#page=22) | Middle | Shift + middle | Wheel | Input events only |
+| [solid_edge](https://www.soliddna.com/SEHelp/ST6/EN/user_interface/mouse1a.htm) | Middle | Shift + middle | Wheel | Input events only |
+
+Observe with `get_window_state(hwnd=..., activate=true, pointer_mode="system", include_text=false, include_screenshot=true, goal="model")`. Measure a viewport rectangle clear of toolbars in the returned image. Use its current state and screenshot IDs. Substitute measured positions for the example below.
+
+```json
+{
+  "state_id": "<current state>",
+  "screenshot_id": "<current window image>",
+  "profile": "blender",
+  "action": "orbit",
+  "region": [80, 130, 660, 470],
+  "x": 370, "y": 310,
+  "x2": 425, "y2": 270,
+  "duration_ms": 300,
+  "timeout_ms": 2200
+}
+```
+
+Use x,y only for select. For wheel zoom add signed `ticks` from ±1 to ±12. Positive means wheel up. Inversion depends on app settings. For Unreal zoom, supply a drag endpoint instead. Drag paths may include up to 128 waypoints. The output crop uses `image_region` to locate it within the current image. Add the crop origin when using points measured in that crop. Set `include_image=false` for metadata alone.
+
+The tool sends one gesture. Optional restore_cursor waits for a visible stable change and checks the endpoint before moving back. It waits for visible change and settling inside the chosen region. A successful pixel check cannot tell which face was selected or verify precise geometry. Inspect selection state, object properties or dimension readback before editing. If the app ignores the gesture, shows a modal, moves its cursor unexpectedly or keeps animating, stop and inspect. Never replay automatically.
+
+## Freeform mouse across apps
+
+For a shared desktop task, call `desktop_mouse()` to see the desktop and cursor. It works across visible windows, app boundaries, window frames, the taskbar and menus. Windows routes the events. A window does not need to expose accessible controls. Never assume that delivery means an application accepted a drop or drew a stroke.
+
+For example, to drag between two visible apps, use the latest `screenshot.id` and replace all example points with measured image positions. Add `target_hwnd` and `drop_hwnd` to the drag when both window handles are known.
+
+```json
+{
+  "screenshot_id": "<current desktop image ID>",
+  "steps": [
+    {"action":"drag", "x":130, "y":210, "path":[[180,220],[520,270]],
+     "x2":780, "y2":330, "hold_before_ms":75, "duration_ms":550}
+  ],
+  "include_screenshot": true
+}
+```
+
+For freehand work, use `draw` with a list of strokes, or control every press and release. This example holds the middle button across a curved path and a short pause. Use the binding appropriate to the app.
+
+```json
+{
+  "screenshot_id": "<current desktop image ID>",
+  "steps": [
+    {"action":"key_down","key":"shift"},
+    {"action":"down","button":"middle","x":310,"y":210},
+    {"action":"move","path":[[350,235],[385,224],[420,180]],"duration_ms":260},
+    {"action":"wait","duration_ms":80},
+    {"action":"up","button":"middle"},
+    {"action":"key_up","key":"shift"}
+  ],
+  "include_screenshot": true
+}
+```
+
+- **Coordinates.** A desktop image ID selects image pixels. Use `coord_space="normalized"` for 0–1 within that image. Without an ID the default is physical screen pixels, including negative coordinates. Relative points are physical offsets from the cursor at the beginning of each step. A step may override the coordinate space. With a supplied image, use targets inside its bounds.
+- **Gestures.** Use left, middle, right, x1 or x2 with down/up, click (click_count 1–3), hold, drag or draw. Move and hover accept a path then an optional endpoint. Use `strokes=[[[x,y],[x,y],...],...]` for draw. Add ctrl, shift or alt via modifiers or paired key_down/key_up. Scroll takes dx/dy notches (positive right/up) or scroll_x/scroll_y wheel units (positive right/down, 120 per notch).
+- **Output.** Actions return compact status by default. Request a final image at a decision point or specify a physical `region=[left,top,width,height]` for a crop. The default delay before that image is 70 ms. For a popup, right_click with a final image, inspect the result, then select from the new screenshot. A read with `include_screenshot=false` returns status only.
+- **Holds.** Prefer down and up in one call. For inspection while pressed, set `keep_down_ms` between 100 and 30000. Check `held_buttons` and `hold_remaining_ms`, finish with up or release, and leave `restore_cursor` off during the hold. Expiry releases held inputs and pauses control. Use cursor restoration only after a balanced gesture.
+- **Limits.** Up to 128 steps, 8192 path vertices, 128000 physical pixels of path travel and 30 seconds of requested timing. A single duration can be up to 6000 ms. Desktop screenshot IDs expire after 120 seconds and are consumed on dispatch. Use short sequences and inspect partial results before continuing.
+
 ## Sharing the cursor
 
-For quiet work in a compatible window, leave the default independent pointer selected. To collaborate on the same cursor, use `get_window_state(hwnd=..., pointer_mode="system", activate=true)`. During shared actions and batches, move the mouse more than three physical pixels or press a different mouse button to take over. The server samples the cursor and buttons, releases its own held inputs on detection, and pauses with `reason="human_intervention"`. Use double Escape or Ctrl+Alt+F12 for an emergency stop.
+For quiet work in a compatible window, leave the default independent pointer selected. For shared work limited to a single window, use `get_window_state(hwnd=..., pointer_mode="system", activate=true)`. During shared actions and batches, move the mouse more than three physical pixels or press a different mouse button to take over. The server samples the cursor and buttons, releases its own held inputs on detection, and pauses with `reason="human_intervention"`. Use double Escape or Ctrl+Alt+F12 for an emergency stop.
 
 Check `control_state(action="status")` for the pause reason. Only after the user explicitly requests continuation, call `control_state(action="resume")` and obtain a new window state. Inspect partial effects before continuing. There is no automatic retry. Very brief changes between samples can be missed. Cursor movement by other software can also pause input.
 
@@ -119,6 +193,8 @@ Inspect the result or a meaningful postcondition. Use `wait_stable_ms=800` for a
 
 | Group | Tools |
 | --- | --- |
+| 3D viewport | `viewport_action` selects a navigation keymap, checks the path, sends one action and returns a measured viewport crop with change and settling evidence. |
+| Freeform shared mouse | `desktop_mouse` observes, drives a path or executes a sequence across visible windows. Works with optional desktop image IDs, crops and handle checks. |
 | File dialogs | `file_dialog_open`, `file_dialog_save` stage a checked local path by default. Only `submit=true` requests submission. |
 | Visual inspection | `ocr_find` returns indexed OCR centers. `capture_burst` returns a single inspection grid. |
 | Discovery & windows | `desktop_status`, `list_apps`, `list_windows`, `launch_app`, `focus_window`, `manage_window`. Filter by `pid`, `process`, `exclude_process`. Launch executables with `env`, `detach` or `return_state`. Close uses `wait_exit_ms`. |
@@ -142,22 +218,26 @@ Use the guarded workflow for new integrations. The lower-level input and run_act
 - **Audit log:** rolling JSONL log at `%LOCALAPPDATA%\antigravity-computer-use\actions.jsonl`. Entries omit typed text, clipboard contents, window titles, launch arguments, and key sequences.
 - **Passwords & prompts:** password control values are redacted (`[REDACTED_PASSWORD]`) and writes to password fields are refused. Avoid capturing sensitive screens. OCR and images can expose visible information. Leave elevated or protected prompts to the user.
 - **Independent mouse compatibility:** classic Win32 controls and custom canvases work well; apps that read raw input or require real cursor state (some Chromium/Electron, WinUI 3, or game windows) need `pointer_mode="system"`. The plugin will never silently fall back to taking over your real mouse.
-- **Draw limits per batch:** up to 96 strokes, 4,096 vertices, 64,000 physical pixels of travel, and 12 s requested duration.
+- **Window-bound draw limits per batch:** up to 96 strokes, 4,096 vertices, 64,000 physical pixels of travel, and 12 s requested duration.
 
 ## Running the checks
 
-From `server/` on an unlocked Windows desktop (after running `.\install.ps1`), run one script at a time. Most open a small disposable window; `verify_calculator.py` skips if Calculator is already open.
+From `server/` on an unlocked Windows desktop (after running `.\install.ps1`), run one script at a time. Most open a small disposable window; `verify_calculator.py` skips if Calculator is already open. `verify_drop.py` uses the Windows .NET Framework 4 x64 C# compiler to build two temporary test windows. These tests use the real cursor. Leave the desktop idle during the run.
 
 ```powershell
 .\.venv\Scripts\python.exe -B .\tests\verify_stdio.py
 .\.venv\Scripts\python.exe -B .\tests\verify_calculator.py --mouse
 .\.venv\Scripts\python.exe -B .\tests\verify_mouse.py
+.\.venv\Scripts\python.exe -B .\tests\verify_freeform.py
+.\.venv\Scripts\python.exe -B .\tests\verify_drop.py
 .\.venv\Scripts\python.exe -B .\tests\verify_interrupt.py
 .\.venv\Scripts\python.exe -B .\tests\verify_takeover.py
 .\.venv\Scripts\python.exe -B .\tests\verify_ink.py
 .\.venv\Scripts\python.exe -B .\tests\verify_recovery.py
 .\.venv\Scripts\python.exe -B .\tests\verify_zoom.py
 .\.venv\Scripts\python.exe -B .\tests\verify_viewport.py
+.\.venv\Scripts\python.exe -B .\tests\verify_navigation.py
+.\.venv\Scripts\python.exe -B .\tests\verify_viewport_frames.py
 .\.venv\Scripts\python.exe -B .\tests\verify_batch.py
 .\.venv\Scripts\python.exe -B .\tests\verify_timing.py
 .\.venv\Scripts\python.exe -B .\tests\verify_touch.py
@@ -167,6 +247,8 @@ From `server/` on an unlocked Windows desktop (after running `.\install.ps1`), r
 .\.venv\Scripts\python.exe -B .\tests\verify_output.py
 .\.venv\Scripts\python.exe -B .\tests\verify_lifecycle.py
 ```
+
+For the optional live Blender test, run `.\.venv\Scripts\python.exe -B .\tests\integration_blender.py --blender "C:\path\to\blender.exe"` with a trusted Blender 4.5 installation on an idle desktop. It runs an isolated factory scene, reads Blender’s view and selection state, and closes only its own test instance. No project files are opened or saved.
 
 For a hands-on test, run `.\.venv\Scripts\python.exe -B .\tests\verify_takeover.py --manual` from the installed server directory. Wait until the pointer lands on the left rectangle on the disposable AGY pad. Move it a few pixels during the five-second hold. The test checks the paused state, a balanced release and rejection of another command, then closes its private server. Run without `--manual` to test explicit resume and fresh actions automatically.
 

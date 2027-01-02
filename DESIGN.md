@@ -38,6 +38,26 @@ An owned foreground dialog or disabled owner produces a handoff without an actio
 
 With input_kind="shortcut", hotkey permits F2, F3, F5, Escape, arrows, Ctrl+S, Ctrl+Shift+S, Ctrl+O, Ctrl+K and Alt+F4. Choose include_text=false on a sparse view. A focused-control query checks password protection and identity without a control-tree traversal. No time bound is promised. Typing remains tied to observed focus.
 
+## Viewport navigation
+
+viewport_action consumes a foreground system-mode observation and a rectangle in current image pixels. Keymaps are explicit. A region must measure at least 48 by 48 image pixels. Gesture.samples checks the precise path against one child control before the press and again during motion. A drag takes 60–4000 ms with a 45 ms dwell and up to 16000 pixels of travel.
+
+Compare the pre-action panel against the observed preview. Resample it with an 85 ms delay between captures and a 300–5000 ms polling budget. The budget excludes dispatch and the final observation. Capture latency can extend it. With restore_cursor the server waits until a changed viewport has settled, rechecks the endpoint and only then attempts restoration. Human intervention always wins. Intermediate samples omit OCR, image encoding and accessibility refresh. Inspect the final observation again before reporting a stable change. Crop delivery preserves full-image action coordinates.
+
+The grayscale preview is bounded to 1024 pixels per side. Count absolute differences above 12 covering at least 48 samples, 0.1 percent of the panel and a span of 24 samples along either axis. For effect detection only, exclude small neighborhoods around the old, start and end cursor positions. Subtle wireframes or color-only selections may be missed. Animations and tooltips can mislead. Visual evidence does not establish camera parameters, object identity or design quality.
+
+After a Blender select only, accept an added leading "* " when the observed process is blender.exe and the entire remaining title is identical. All other window identity checks continue to apply. Never repeat an uncertain input.
+
+## Freeform shared desktop input
+
+desktop_mouse explicitly selects the system cursor. It uses the same SharedCursor, SafetyManager and owned input sets as the other shared entry points. It does not select a foreground app ahead of time. Windows handles activation and mouse capture. A press can begin in one process and reach another. Calls with steps invalidate old window and desktop observations after preflight. A status-only read leaves them intact.
+
+DesktopMouse.plan validates field combinations, button and modifier balance, display bounds, timing, paths and optional handle pins before input. A step can use current screenshot pixels, normalized image endpoints, physical screen pixels or physical offsets from the cursor at step start. The latest desktop capture retains one grayscale preview up to 1600 pixels per side in memory before grid and cursor decoration. Its ID expires after 120 seconds. With an ID the server takes one fresh capture before dispatch and checks local mean absolute luminance differences near planned presses, scroll targets and pinned drops. A difference above 12 stops the call. This detects many changes but cannot prove identity or protect against every change within a sequence.
+
+For each press, the top-level HWND and PID under the point must still match preflight. A drag can also pin drop_hwnd at the destination. The server checks the hit window during motion, rejects unavailable elevation or a detected nested standard confirmation, and uses dense non-coalesced moves for requested paths. A move with two points and no duration or held button can go directly to its destination. Preflight cannot predict new popups. Inspect the desktop after a menu or focus transition.
+
+An explicit keep_down_ms starts a 100–30000 ms deadline after the sequence. The existing watcher stays armed between calls and releases owned inputs on timeout, takeover or shutdown. A new continuation must end balanced or request its own bounded hold. Legacy down gets a 30 second deadline. A failed sequence reports the zero-based stopped_at and completed count when possible. Input already delivered cannot be undone. Completion means events were sent. Inspect pixels or accessibility state for success.
+
 ## Shared cursor and human priority
 
 An explicit restore_cursor=true uses the same monitored input lock to return to the start of a completed system pointer action. Takeover, input failure or a changed layout can prevent restoration. An unchanged independent action can report no_observed_effect. GLFW targets can report may_require_physical_cursor. Neither warning proves which input APIs an app uses.
@@ -55,7 +75,7 @@ Sampling has limits. A press and release between polls, a second press on an alr
 
 ## Input and recovery
 
-Independent input sends local mouse messages to a compatible client control. Each animated segment uses absolute interpolation at most four physical pixels apart before rounding. It rechecks client geometry and the child recipient along the path. A drag can wait 0–2000 ms after down with hold_before_ms. Crossing another child stops the drag and attempts a release on the original recipient. It can work while covered. Shared input requires a foreground target and checks the hit location. Smooth wheel delivery differences cumulative integer samples so the final horizontal and vertical sums match the request. Chords and button lifetimes release on failure. Typing requires a verified non-password focus.
+Independent input sends local mouse messages to a compatible client control. Each animated segment uses absolute interpolation at most four physical pixels apart before rounding. It rechecks client geometry and the child recipient along the path. A drag can wait 0–2000 ms after down with hold_before_ms. Crossing another child stops the drag and attempts a release on the original recipient. It can work while covered. Window-bound shared input requires a foreground target and checks the hit location. Smooth wheel delivery differences cumulative integer samples so the final horizontal and vertical sums match the request. Chords and button lifetimes release on failure. Typing requires a verified non-password focus.
 
 The batch checks window identity, enabled state, foreground status, placement and mapping around actions. An invoked control may take focus, but only explicit focus or a checked focused_element can authorize a new keyboard target. An interruption returns reason and next, with dialog_hwnd when an owned foreground popup is identified. Start a new observation. Never replay earlier steps. Pin main_hwnd by setting a fixed goal category. The four successful_state_ids entries are caller-visible successful observations only. The current state may be newer after an unmet expectation.
 

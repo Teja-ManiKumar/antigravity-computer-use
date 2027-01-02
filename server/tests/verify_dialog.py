@@ -68,13 +68,28 @@ async def check(call, folder, overwrite=False, opening=False, helper=False):
     t.start()
     hwnd = None
     try:
+        # FindWindow can return before the shell has made a dialog visible.
+        # Require the same owned, usable HWND for two polls before any input.
+        ready = None
         for _ in range(100):
             hwnd = gui.FindWindow("#32770", title)
-            if hwnd or result:
+            if result:
                 break
-            await asyncio.sleep(.06)
-        assert hwnd and GetWindowThreadProcessId(hwnd)[1] == os.getpid(), result
-        await asyncio.sleep(.35)
+            if hwnd and GetWindowThreadProcessId(hwnd)[1] == os.getpid():
+                window = win_core.resolve_window(hwnd=hwnd)
+                if (window["is_visible"] and window["enabled"] and not window["is_minimized"]
+                        and not window["is_cloaked"]):
+                    if ready == hwnd:
+                        break
+                    ready = hwnd
+                else:
+                    ready = None
+            else:
+                ready = None
+            await asyncio.sleep(.08)
+        else:
+            raise AssertionError("No visible, enabled test dialog within 8 seconds")
+        assert not result and hwnd and GetWindowThreadProcessId(hwnd)[1] == os.getpid(), result
         d = await call("get_window_state", hwnd=hwnd, activate=True, max_elements=400, max_depth=12,
                        include_screenshot=False)
         tree = d["accessibility"]["tree"]

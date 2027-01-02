@@ -2,6 +2,21 @@
 
 All notable changes to this plugin are documented here.
 
+## 0.10.0
+
+- Added viewport_action for foreground system-mode windows with seven 3D navigation profiles, selection and an optional cropped response. All 30 tools share the existing server. No new runtime dependencies.
+- Check the whole sampled path against one child window before pressing. Guard each sample during input. Reject stale viewport content and retain emergency release and human takeover.
+- Wait for a changed, stable viewport and recheck the final frame. Exclude small hover badges from change evidence. Handle the observed unsaved title prefix after a Blender selection under the same process and window identity.
+- Added verify_navigation.py for input, drift, ignored gestures and takeover. Added verify_viewport_frames.py for delayed restoration, interruption, animation and no change. Added an opt-in live Blender check. README distinguishes real app checks from event coverage.
+
+## 0.9.0
+
+- Added desktop_mouse for shared Windows input across applications, popups and non-client areas. Send up to 128 steps with freehand paths, multi-button holds, modifiers, waits, both wheel axes and separate strokes. The independent window pointer remains the default.
+- Added physical, image, normalized and relative points, explicit target and drop handles, optional cursor restoration, compact status, cropped observations and a single optional final image. Recheck desktop image targets, monitor layout, elevation and window identity.
+- Added held_buttons and hold_remaining_ms. A bounded hold can span calls. Abandoned holds release and pause the server, including legacy down events. Movement or a button mismatch yields the cursor to the user.
+- Extended mouse_action with paths, strokes, relative and normalized motion, raw wheel deltas, drag dwell and cursor restoration. Existing tool names remain. There are 29 tools and no new runtime dependencies.
+- Added verify_freeform.py and verify_drop.py covering actual Win32 messages, takeover, stale or changed targets, OLE transfer between processes, moving and resizing a window and navigating a popup.
+
 ## 0.8.0
 
 - Added file_dialog_save and file_dialog_open. Both stage by default. A filename Edit uses verified keyboard entry and exact readback. Existing destinations and automatic overwrite confirmation are refused by the Save helper. Detected nested standard prompts require human review.
