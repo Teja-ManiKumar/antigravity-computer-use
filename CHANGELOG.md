@@ -2,6 +2,13 @@
 
 All notable changes to this plugin are documented here.
 
+## 0.11.0
+
+- Steer a shared drag across multiple calls within its original hold deadline. Move along a timed path on release, including a modifier through mouse-up. Add cubic curves to draw, drag, move, hover and up. Hold Space through a foreground canvas drag with an explicit target.
+- Request a small crop around the cursor and read standard Windows cursor shapes. Wait for change, stability or both in a measured desktop region. Reuse matching target checks and the last sampled frame. Optional status-only results omit images.
+- Check cursor movement again immediately before Windows input. Preserve the emergency release path. Refresh hold time after screenshot capture and discard the image on detected takeover.
+- Added public tool tests for steering, cubic drawing, Space drags, visual feedback and interruption. Extended OLE transfer and input race tests. Same 30 tools and dependencies.
+
 ## 0.10.0
 
 - Added viewport_action for foreground system-mode windows with seven 3D navigation profiles, selection and an optional cropped response. All 30 tools share the existing server. No new runtime dependencies.

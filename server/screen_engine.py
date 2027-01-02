@@ -13,9 +13,21 @@ import time
 from typing import Any
 
 import mss
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from win_core import get_cursor_pos, get_virtual_screen, list_monitors
+
+
+def difference(a, b, ignore=()):
+    # Require motion distributed across the panel. A caret or a single status pixel is insufficient.
+    mask = ImageChops.difference(a, b).point(lambda v: 255 if v > 12 else 0)
+    for box in ignore:
+        mask.paste(0, box)
+    count = mask.histogram()[255]
+    fraction = count / (mask.width * mask.height)
+    bounds = mask.getbbox()
+    spread = bool(bounds and max(bounds[2] - bounds[0], bounds[3] - bounds[1]) >= 24)
+    return spread and count >= 48 and fraction >= 0.001, round(fraction, 6)
 
 
 def _load_font(size: int = 12) -> Any:

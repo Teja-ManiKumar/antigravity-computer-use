@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import time
 from typing import Literal
@@ -10,13 +10,15 @@ from typing import Literal
 from PIL import ImageChops, ImageStat
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pywintypes import error as Win32Error
+import win32con as wc
+import win32gui as gui
 from win32process import GetWindowThreadProcessId
 
 import dialogs
 import win_core as win
 from pointer import ACTIONS, BUTTONS, MODIFIERS, Gesture, modifiers_down, _wait
 from safety import HumanIntervention, EmergencyStopError
-from screen_engine import ScreenEngine
+from screen_engine import ScreenEngine, difference
 
 Space = Literal["screen", "image", "normalized", "relative"]
 
@@ -29,6 +31,7 @@ class Step(BaseModel):
     y: float | None = None
     x2: float | None = None
     y2: float | None = None
+    curve: Literal["linear", "cubic"] = "linear"
     path: list[list[float]] | None = Field(None, max_length=8192)
     strokes: list[list[list[float]]] | None = Field(None, max_length=128)
     button: str = "left"
@@ -55,6 +58,39 @@ class Operation:
     drop: tuple | None = None
 
 
+def cubic_path(points, budget):
+    """Flatten connected cubic Beziers to screen pixels with bounded subdivision."""
+    if len(points) < 4 or (len(points) - 1) % 3:
+        raise ValueError("A cubic path needs a start then two controls and an endpoint per segment.")
+    line = [points[0]]
+
+    def midpoint(p, q):
+        return ((p[0] + q[0]) / 2, (p[1] + q[1]) / 2)
+
+    def segment(a, b, c, d):
+        # Compare each control to the matching control on the chord. This also
+        # subdivides collinear loops/backtracking where line distance is zero.
+        if all(abs(3*v - 2*x - y) <= 1.5 and abs(3*w - x - 2*y) <= 1.5
+               for x, v, w, y in zip(a, b, c, d)):
+            end = tuple(map(round, d))
+            if line[-1] != end:
+                line.append(end)
+                if len(line) > budget:
+                    raise ValueError("Split the curve. Limit 8192 expanded vertices per call.")
+            return
+        ab, bc, cd = midpoint(a, b), midpoint(b, c), midpoint(c, d)
+        left, right = midpoint(ab, bc), midpoint(bc, cd)
+        mid = midpoint(left, right)
+        segment(a, ab, left, mid)
+        segment(mid, right, cd, d)
+
+    for i in range(0, len(points) - 1, 3):
+        segment(*points[i:i+4])
+    if len(line) < 2:
+        raise ValueError("A cubic path must travel at least one pixel.")
+    return line
+
+
 def hit(point):
     child = win.user32.WindowFromPoint(win.POINT(*point))
     root = win.user32.GetAncestor(child, 2) if child else None
@@ -63,10 +99,33 @@ def hit(point):
     return int(root), GetWindowThreadProcessId(root)[1]
 
 
+CURSORS = {
+    wc.IDC_ARROW: "arrow", wc.IDC_CROSS: "crosshair", wc.IDC_IBEAM: "text",
+    wc.IDC_HAND: "hand", wc.IDC_WAIT: "busy", wc.IDC_APPSTARTING: "working",
+    wc.IDC_NO: "forbidden", wc.IDC_SIZEALL: "move", wc.IDC_SIZEWE: "resize_ew",
+    wc.IDC_SIZENS: "resize_ns", wc.IDC_SIZENESW: "resize_nesw", wc.IDC_SIZENWSE: "resize_nwse",
+    wc.IDC_UPARROW: "up_arrow", wc.IDC_HELP: "help",
+}
+
+
+def cursor_shape():
+    """Report recognizable system cursors. Do not guess at app-specific tool icons."""
+    try:
+        flags, current, _ = gui.GetCursorInfo()
+        if not flags & 1:
+            return "hidden"
+        for resource, name in CURSORS.items():
+            if current == gui.LoadCursor(0, resource):
+                return name
+        return "custom"
+    except (Win32Error, OSError):
+        return "unknown"
+
+
 def live_info():
     cursor = win.get_cursor_pos()
     data = dict(
-        cursor=list(cursor), foreground_hwnd=win.user32.GetForegroundWindow(), **win.pointer_status()
+        cursor=list(cursor), cursor_shape=cursor_shape(), foreground_hwnd=win.user32.GetForegroundWindow(), **win.pointer_status()
     )
     try:
         hwnd, pid = hit(cursor)
@@ -76,13 +135,65 @@ def live_info():
     return data
 
 
-def check_patches(tf, old, points):
+def cursor_crop(size):
+    """Keep a small inspection image on the cursor's physical monitor, including at edges."""
+    x, y = win.get_cursor_pos()
+    for monitor in win.list_monitors():
+        b = monitor["bounds"]
+        if b["left"] <= x < b["right"] and b["top"] <= y < b["bottom"]:
+            w, h = min(size, b["right"] - b["left"]), min(size, b["bottom"] - b["top"])
+            return dict(left=max(b["left"], min(x - w//2, b["right"] - w)),
+                        top=max(b["top"], min(y - h//2, b["bottom"] - h)), width=w, height=h)
+    raise ValueError("Cursor outside desktop. Observe the current display layout.")
+
+
+class VisualCheck:
+    """Sample undecorated pixels. Never resend input to obtain a change."""
+    def __init__(self, region, goal, timeout_ms):
+        self.region = region
+        self.goal = goal
+        self.timeout_ms = timeout_ms
+        self.frame = None
+        self.before = None
+        self.effect = {}
+
+    def sample(self):
+        self.frame = ScreenEngine.grab(**self.region)
+        return ScreenEngine.preview(self.frame)
+
+    def wait(self, check):
+        start = time.perf_counter()
+        deadline = start + self.timeout_ms / 1000
+        prior = None
+        samples = quiet = 0
+        while True:
+            _wait(min(.065, deadline - time.perf_counter()), check)
+            current = self.sample()
+            check()
+            samples += 1
+            changed, fraction = difference(self.before, current)
+            quiet = quiet + 1 if prior is not None and not difference(prior, current)[0] else 0
+            stable = quiet >= 2
+            now = time.perf_counter()
+            ok = (changed or self.goal == "stable") and (stable or self.goal == "change")
+            if ok or now >= deadline:
+                self.effect = dict(changed=changed, stable=stable, changed_fraction=fraction,
+                                   samples=samples, elapsed_ms=round((now-start)*1000))
+                return ok
+            prior = current
+
+
+def check_patches(tf, old, points, visual=None):
     """Recheck intended presses against the undecorated desktop, before any event."""
     if not points:
         return
     left, top = tf["origin_x"], tf["origin_y"]
     w, h = tf["src_width"], tf["src_height"]
-    new = ScreenEngine.preview(ScreenEngine.grab(left, top, w, h))
+    if visual and visual.region == dict(left=left, top=top, width=w, height=h):
+        # One live read serves both stale-target detection and the pre-input baseline.
+        new = visual.before = visual.sample()
+    else:
+        new = ScreenEngine.preview(ScreenEngine.grab(left, top, w, h))
     if new.size != old.size:
         raise ValueError("Desktop size changed. Observe again.")
     delta = ImageChops.difference(old, new)
@@ -189,14 +300,16 @@ class DesktopMouse:
         if s.button not in BUTTONS:
             raise ValueError("Use left, middle, right, x1 or x2.")
         allowed = {"x", "y", "coord_space", "target_hwnd", "button"}
-        if action not in ("down", "up"):
+        if action != "down":
             allowed |= {"duration_ms", "modifiers"}
         if action == "click":
             allowed.add("click_count")
         if action == "scroll":
             allowed |= {"dx", "dy", "scroll_x", "scroll_y"}
-        if action in ("move", "hover", "drag"):
+        if action in ("move", "hover", "drag", "up"):
             allowed.add("path")
+        if action in ("move", "hover", "drag", "up", "draw"):
+            allowed.add("curve")
         if action == "drag":
             allowed |= {"x2", "y2", "drop_hwnd", "hold_before_ms"}
         if action == "draw":
@@ -213,10 +326,10 @@ class DesktopMouse:
 
         xy = point([s.x, s.y]) if s.x is not None or s.y is not None else None
         path = [point(p) for p in s.path or []]
-        if action in ("move", "hover"):
+        if action in ("move", "hover", "up"):
             route = [cursor, *path] + ([xy] if xy else [])
-            if len(route) < 2:
-                raise ValueError("move requires x,y or path.")
+            if len(route) < 2 and (action != "up" or s.duration_ms):
+                raise ValueError("Moving requires x,y or path.")
             lines = [route]
         elif action == "drag":
             if s.x2 is not None or s.y2 is not None:
@@ -236,12 +349,19 @@ class DesktopMouse:
             if (s.button in buttons) == (action == "down"):
                 raise ValueError("Unpaired or duplicate button event.")
             (buttons.add if action == "down" else buttons.remove)(s.button)
-        else:
+        if action != "down":
+            # Space can activate a focused control. Allow it only as a bounded
+            # drag in a specifically selected foreground canvas.
+            modifiers = [m.strip().lower() for m in s.modifiers or []]
+            pan = "space" in modifiers
+            if pan and (modifiers != ["space"] or action != "drag" or keys or buttons
+                        or not s.target_hwnd or s.drop_hwnd not in (None, s.target_hwnd)):
+                raise ValueError("Use Space alone for a drag with a foreground target_hwnd.")
             g = Gesture.parse(
-                action,
-                s.button,
+                "move" if action == "up" else action,
+                "left" if action == "up" else s.button,
                 s.click_count,
-                s.modifiers,
+                [] if pan else modifiers,
                 s.dx,
                 s.dy,
                 s.scroll_x,
@@ -249,6 +369,8 @@ class DesktopMouse:
                 s.duration_ms,
                 s.hold_before_ms,
             )
+            if pan:
+                g = replace(g, modifiers=(wc.VK_SPACE,))
             if g.kind not in ("move", "scroll") and g.button in buttons:
                 raise ValueError("Button already down. Use move or up.")
             if keys.intersection(g.modifiers):
@@ -256,6 +378,8 @@ class DesktopMouse:
             self.duration += (g.duration_ms * g.count + g.hold_before_ms) * len(lines)
         ops = []
         for line in lines:
+            if s.curve == "cubic":
+                line = cubic_path(line, 8192 - self.vertices)
             self.vertices += len(line)
             self.distance += sum(math.dist(a, b) for a, b in zip(line, line[1:]))
             if self.vertices > 8192 or self.distance > 128000 or self.duration > 30000:
@@ -263,16 +387,20 @@ class DesktopMouse:
                     "Split long paths at a release. Maximum 8192 vertices, 128000 pixels and 30 s."
                 )
             op = Operation(i, s, line, g)
-            if action in ("move", "hover"):
-                if s.target_hwnd is not None:
+            if action in ("move", "hover", "up"):
+                if action == "up" or s.target_hwnd is not None:
                     op.drop = self._guard(line[-1], s.target_hwnd)
             else:
                 if self.tf and self.screen.image_point(self.tf, *line[0]) is None:
                     raise ValueError("Current cursor outside screenshot. Supply x and y.")
                 op.source = self._guard(line[0], s.target_hwnd)
-                if self.tf and action != "up":
+                if self.tf:
                     self.patches.add(line[0])
                 if action == "drag":
+                    if wc.VK_SPACE in g.modifiers:
+                        self._pan_guard(op.source)
+                        for p in g.samples(line, precise=True, paced=False):
+                            self._guard(p, expected=op.source)
                     drop = self._guard(line[-1], s.drop_hwnd)
                     if s.drop_hwnd is not None:
                         op.drop = drop
@@ -281,7 +409,7 @@ class DesktopMouse:
             ops.append(op)
         return ops
 
-    def plan(self, steps, coord_space, screenshot_id, keep_down_ms, restore_cursor):
+    def plan(self, steps, coord_space, screenshot_id, keep_down_ms, restore_cursor, visual=None):
         if not 1 <= len(steps) <= 128:
             raise ValueError("Use 1–128 desktop steps.")
         if screenshot_id is not None:
@@ -289,6 +417,7 @@ class DesktopMouse:
             self.screen.check_layout(self.tf)
         space = coord_space or ("image" if self.tf else "screen")
         buttons = set(win.pointer_status()["held_buttons"])
+        inherited = buttons.copy()
         keys = set()
         cursor = self.origin
         ops = []
@@ -296,6 +425,7 @@ class DesktopMouse:
             try:
                 s = Step.model_validate(fields)
                 part = self._step(i, s, space, cursor, buttons, keys)
+                inherited.intersection_update(buttons)
                 cursor = part[-1].points[-1]
                 ops.extend(part)
             except ValidationError as exc:
@@ -307,27 +437,45 @@ class DesktopMouse:
             raise ValueError("Limit requested timing to 30000 ms.")
         if keys:
             raise ValueError("Unpaired modifier. Release keys within the same call.")
-        if buttons and not keep_down_ms:
+        if buttons and restore_cursor:
+            raise ValueError("Cannot restore the cursor while a button remains held.")
+        if buttons - inherited and not keep_down_ms:
             raise ValueError("Unpaired button. Add an up or request keep_down_ms for a bounded hold.")
-        if keep_down_ms and (not buttons or restore_cursor or not 100 <= keep_down_ms <= 30000):
+        if keep_down_ms and (not buttons or not 100 <= keep_down_ms <= 30000):
             raise ValueError(
                 "keep_down_ms requires a held button, 100–30000 ms and no cursor restoration."
             )
         if self.tf:
-            check_patches(self.tf, self.reference, self.patches)
-        return ops
+            check_patches(self.tf, self.reference, self.patches, visual)
+        return ops, bool(buttons)
 
     def _keyboard_guard(self):
         self._check_layout()
         foreground = win.resolve_window()
         self._allow((foreground["hwnd"], foreground["pid"]))
 
+    @staticmethod
+    def _pan_guard(identity):
+        win.check_target(*identity)
+        if any(win.user32.GetAsyncKeyState(k) & 0x8000 for k in
+               (wc.VK_CONTROL, wc.VK_SHIFT, wc.VK_MENU, wc.VK_LWIN, wc.VK_RWIN)):
+            raise ValueError("Release keyboard modifiers before a Space drag.")
+
     def _perform(self, op):
         s, g, points = op.step, op.gesture, op.points
         start, end = points[0], points[-1]
 
+        pan = g and wc.VK_SPACE in g.modifiers
+
         def guard(p):
-            self._guard(p, expected=op.source if p == start else op.drop if p == end else None)
+            if pan:
+                self._pan_guard(op.source)
+                self._guard(p, expected=op.source)
+                return
+            expected = op.source if p == start else None
+            if p == end and op.drop:
+                expected = op.drop
+            self._guard(p, expected=expected)
 
         def at_start():
             guard(start)
@@ -342,7 +490,7 @@ class DesktopMouse:
             _wait(s.duration_ms / 1000, self._check_layout)
         elif s.action in ("key_down", "key_up"):
             win._key_event(MODIFIERS[s.key.lower()], s.action == "key_down", self._keyboard_guard)
-        elif s.action in ("down", "up"):
+        elif s.action == "down":
             guard(start)
             if win.get_cursor_pos() != start:
                 win.move_mouse(*start, abort_check=lambda: guard(start))
@@ -350,6 +498,14 @@ class DesktopMouse:
             win.mouse_button_event(s.button, s.action, at_start)
         elif g.kind == "move":
             with modifiers_down(g.modifiers, self._keyboard_guard):
+                if s.action == "up":
+                    if len(points) > 1:
+                        g._trace(points, guard, precise=True)
+                    guard(end)
+                    if win.get_cursor_pos() != end:
+                        raise ValueError("Pointer missed the requested release point.")
+                    win.mouse_button_event(s.button, "up")
+                    return
                 if len(points) == 2 and not g.duration_ms and not win.pointer_status()["held_buttons"]:
                     guard(end)
                     win.move_mouse(*end, abort_check=lambda: guard(end), precise=True)
@@ -360,9 +516,12 @@ class DesktopMouse:
                 if win.get_cursor_pos() != end:
                     raise ValueError("Pointer missed the requested endpoint.")
         else:
+            if pan:
+                win.move_mouse(*start, abort_check=lambda: guard(start))
+                at_start()
             g.perform(points, guard, precise=True)
 
-    def run(self, steps, coord_space, screenshot_id, keep_down_ms, restore_cursor):
+    def run(self, steps, coord_space, screenshot_id, keep_down_ms, restore_cursor, visual=None):
         started = time.perf_counter()
         try:
             with self.safety.shared_input():
@@ -370,14 +529,18 @@ class DesktopMouse:
                 self.origin = win.get_cursor_pos()
                 retain_buttons = False
                 try:
-                    ops = self.plan(steps, coord_space, screenshot_id, keep_down_ms, restore_cursor)
+                    ops, held = self.plan(steps, coord_space, screenshot_id, keep_down_ms,
+                                          restore_cursor, visual)
+                    if visual and visual.before is None:
+                        visual.before = visual.sample()
                     self.session.discard()
                     self.screen.invalidate()
                     self._check_layout(True)
-                    error = self._dispatch(ops, keep_down_ms, restore_cursor)
+                    error = self._dispatch(ops, keep_down_ms, restore_cursor, visual)
                     if error:
                         return error
-                    retain_buttons = bool(keep_down_ms)
+                    # A steering call inherits the original watchdog deadline.
+                    retain_buttons = held
                 finally:
                     # Also release a previous split hold if its continuation was invalid.
                     if not retain_buttons:
@@ -389,22 +552,29 @@ class DesktopMouse:
         result = dict(
             ok=True, completed=self.completed, elapsed_ms=round((time.perf_counter() - started) * 1000)
         )
+        if visual:
+            result["effect"] = visual.effect
         if restore_cursor:
             result["cursor_restored"] = win.get_cursor_pos() == self.origin
         return result
 
-    def _dispatch(self, ops, keep_down_ms, restore_cursor):
+    def _dispatch(self, ops, keep_down_ms, restore_cursor, visual):
         try:
             for n, op in enumerate(ops):
                 self.index = op.index
                 self._perform(op)
                 if n + 1 == len(ops) or ops[n + 1].index != op.index:
                     self.completed += 1
+            if keep_down_ms:
+                win.bound_button_hold(keep_down_ms)
+            if visual and not visual.wait(self._check_layout):
+                return dict(ok=False, completed=self.completed, effect=visual.effect,
+                            reason="desktop_unstable" if visual.effect["changed"]
+                            or visual.goal == "stable" else "no_desktop_change",
+                            next="Inspect the result. Input was sent. Do not replay.")
             if restore_cursor:
                 self._check_layout(True)
                 win.move_mouse(*self.origin, abort_check=self.safety.check)
-            if keep_down_ms:
-                win.bound_button_hold(keep_down_ms)
             return None
         except EmergencyStopError:
             raise

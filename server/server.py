@@ -16,7 +16,7 @@ import catalog
 import dialogs
 import labels
 import navigation
-from desktop_mouse import DesktopMouse, Space, live_info
+from desktop_mouse import DesktopMouse, Space, VisualCheck, cursor_crop, live_info
 from delivery import Output
 from window_capture import capture_window, close_capture
 from window_session import WindowSession
@@ -724,8 +724,11 @@ def desktop_mouse(
     settle_ms: int = 70,
     restore_cursor: bool = False,
     keep_down_ms: int = 0,
+    around_cursor: int | None = None,
+    wait_for: Literal["change", "stable", "change_and_stable"] | None = None,
+    timeout_ms: int = 1200,
 ) -> list[TextContent | ImageContent]:
-    """Freeform shared Windows mouse across apps, taskbar, menus and window borders. Omit steps to see the desktop. Pass screenshot.id as screenshot_id for image pixels. Otherwise use physical screen coordinates. A step can override coord_space with relative (physical offsets) or normalized (0–1 image). Steps use action, x,y and optional target_hwnd. Supports move/hover via path=[[x,y],...], click, double_click, right_click, middle_click, hold, down, up, scroll, drag to x2,y2 via path with optional drop_hwnd, draw with strokes=[[[x,y],...]], key_down/key_up with key=ctrl, shift or alt, wait(duration_ms) and release. Button left/right/middle/x1/x2. Optional duration_ms, modifiers, click_count, dx/dy notches or scroll_x/scroll_y units. Balance holds in one call or set keep_down_ms=100–30000 to inspect while pressed. Request include_screenshot=true for final pixels. Stop on human_intervention. Never replay."""
+    """Freeform shared Windows mouse across apps, menus and window borders. Omit steps to see the desktop. Pass screenshot.id as screenshot_id for image pixels, else physical screen. Step coord_space can be relative (from step start) or normalized (0–1 image). Steps use action, x,y and optional target_hwnd. Use move/hover, click, double_click, right_click, middle_click, hold, down, up, scroll, drag to x2,y2 with optional drop_hwnd, draw with strokes=[[[x,y],...]], key_down/key_up (key=ctrl, shift or alt), wait(duration_ms) or release. Button left/right/middle/x1/x2. Optional duration_ms, modifiers, click_count, dx/dy notches or scroll_x/scroll_y units. For a Space drag use modifiers=["space"] and foreground target_hwnd. Use path=[[x,y],...] on move, drag or up. Optional curve=cubic uses two controls then endpoint per segment, including draw. For split drags set keep_down_ms=100–30000 on down, steer with move, finish with up before expiry. For pixels use include_screenshot=true, around_cursor=320 or physical region=[left,top,width,height]. With region use wait_for=change_and_stable for delayed feedback. Stop on takeover or timeout. Never replay."""
     safety.check()
     if not 320 <= max_dim <= 4096 or not 0 <= settle_ms <= 5000:
         raise ValueError("Use max_dim 320–4096 and settle_ms 0–5000.")
@@ -739,34 +742,55 @@ def desktop_mouse(
                 region[0]+region[2]>vs["right"] or region[1]+region[3]>vs["bottom"]):
             raise ValueError("region outside the virtual desktop.")
     observe = steps is None
+    if around_cursor is not None and (area or not 64 <= around_cursor <= 2048):
+        raise ValueError("Use around_cursor 64–2048 without region.")
+    if wait_for and (observe or not area or min(region[2:]) < 24 or not 200 <= timeout_ms <= 5000):
+        raise ValueError("wait_for needs steps, a physical region at least 24x24 and timeout_ms 200–5000.")
     if observe and (keep_down_ms or restore_cursor or screenshot_id is not None):
         raise ValueError("Use steps for input options. Omit screenshot_id for a new observation.")
     capture = observe if include_screenshot is None else include_screenshot
-    if grid or area:
+    if grid or around_cursor or (area and not (wait_for and include_screenshot is False)):
         if include_screenshot is False:
-            raise ValueError("grid and region require a screenshot.")
+            raise ValueError("grid and crops require a screenshot.")
         capture = True
+    visual = VisualCheck(area, wait_for, timeout_ms) if wait_for else None
     data = {"ok":True} if observe else DesktopMouse(session).run(
-        steps,coord_space,screenshot_id,keep_down_ms,restore_cursor)
+        steps,coord_space,screenshot_id,keep_down_ms,restore_cursor,visual)
     if data.get("paused"):
         return _response(data,None)
-    if not observe and capture:
-        from pointer import _wait
-        _wait(settle_ms/1000,safety.check)
-    data.update(live_info())
-    if not capture:
-        return _response(data,None)
-    session.discard()
+    image = None
     try:
-        raw,fmt,tf = screen.capture(region=area,max_dim=max_dim,show_cursor=True,grid=grid,grid_space="image")
-    except Exception as exc:
-        screen.invalidate()
-        if observe:
-            raise
-        data.update(capture_error=type(exc).__name__,next="Reobserve the desktop. Do not replay input.")
-        return _response(data,None)
-    data.update(screenshot=tf,cursor_image=screen.image_point(tf,*tf["cursor_screen"]))
-    return _response(data,(raw,fmt))
+        if capture:
+            if not observe and not visual:
+                from pointer import _wait
+                _wait(settle_ms/1000, safety.check)
+            session.discard()
+            try:
+                if around_cursor:
+                    area = cursor_crop(around_cursor)
+                opts = dict(max_dim=max_dim, show_cursor=True, grid=grid, grid_space="image")
+                if visual and data["ok"] and not restore_cursor:
+                    raw,fmt,tf = screen.encode(visual.frame, area["left"], area["top"], **opts)
+                else:
+                    raw,fmt,tf = screen.capture(region=area, **opts)
+            except Exception as exc:
+                screen.invalidate()
+                win_core.release_all_modifiers_and_buttons()
+                if observe:
+                    raise
+                data.update(ok=False, capture_error=type(exc).__name__,
+                            next="Reobserve the desktop. Do not replay input.")
+            else:
+                data.update(screenshot=tf, cursor_image=screen.image_point(tf, *tf["cursor_screen"]))
+                image = (raw, fmt)
+        # A bounded press is still monitored while the image is encoded.
+        # Return the remaining time at delivery and discard pixels after takeover.
+        data.update(live_info())
+        safety.check()
+    except HumanIntervention as stop:
+        session.forget()
+        return _response(dict(stop.report(), completed=data.get("completed", 0)), None)
+    return _response(data, image)
 
 
 @mcp.tool(structured_output=False)

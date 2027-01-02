@@ -35,7 +35,7 @@ class DropPad {
                 if (e.Data.GetDataPresent(DataFormats.UnicodeText)) e.Effect=DragDropEffects.Copy;
             };
             form.DragDrop += (o,e)=>{
-                if ((string)e.Data.GetData(DataFormats.UnicodeText)==token) form.Text=args[0]+" received";
+                if ((string)e.Data.GetData(DataFormats.UnicodeText)==token) form.Text+=" received";
             };
         }
         var menu = new ContextMenuStrip();
@@ -140,6 +140,27 @@ async def main():
             await asyncio.sleep(0.12)
             assert gui.GetWindowText(b) == title + " received", r
             print("PASS Windows OLE data received across two processes, wrong drop target refused")
+            # Let the agent inspect the destination while the OS owns an OLE drag.
+            start = await call("desktop_mouse", steps=[
+                dict(action="down", x=x, y=y, target_hwnd=a),
+                dict(action="wait", duration_ms=75)
+            ], keep_down_ms=5000)
+            assert start["ok"] and start["held_buttons"] == ["left"], start
+            try:
+                held = await call("desktop_mouse", steps=[
+                    dict(action="move", x=u-50, y=v-25, duration_ms=350, target_hwnd=b)
+                ], around_cursor=200)
+                assert held["_bytes"] and held["held_buttons"] == ["left"], held
+                result = await call("desktop_mouse", screenshot_id=held["screenshot"]["id"],
+                                    steps=[dict(action="up", x=150, y=125, target_hwnd=b,
+                                                duration_ms=190, path=[[118, 120]])])
+                assert result["ok"] and not result["held_buttons"], result
+            finally:
+                if (await call("desktop_mouse", include_screenshot=False))["held_buttons"]:
+                    await call("desktop_mouse", steps=[dict(action="release")])
+            await asyncio.sleep(.12)
+            assert gui.GetWindowText(b) == title + " received received"
+            print("PASS second OLE transfer with live inspection, steering and timed release")
             l, t, _, _ = gui.GetWindowRect(a)
             x, y = gui.ClientToScreen(a, (78, -13))
             assert gui.WindowFromPoint((x, y)) == a and t < y

@@ -21,7 +21,7 @@ On compatible Win32 apps, it can even draw multi-stroke sketches in a background
 
 ## What it can do
 
-Version 0.10.0 adds 3D viewport navigation and visible response checks to the freeform mouse. All 30 tools use the existing local server. See [design notes](DESIGN.md) for limits and coordinate rules.
+Version 0.11.0 lets an agent steer the shared Windows mouse while holding a button, inspect a small area under the cursor, draw smooth curves and wait for visible changes across apps. No app profile is required. All 30 tools use the existing local server. See [design notes](DESIGN.md) for limits and coordinate rules.
 
 - **Inspect small targets.** Use a low-resolution scout image, then zoom one region at native resolution. Optional grounding offers UIA centers, OCR labels and up to six edge-rich regions on sparse views. Treat visual regions as places to inspect.
 - **Work in short batches.** Send up to 16 steps with optional checks. AGY refreshes after each action and returns step results and one final observation. A failed check stops the sequence. Earlier actions stay applied.
@@ -34,40 +34,6 @@ Version 0.10.0 adds 3D viewport navigation and visible response checks to the fr
 - **Shared Windows mouse when needed:** switch to `pointer_mode="system"` with `activate=true` for apps that only respond to physical input, Alt chords, title bars, or drags across controls.
 - **Guarded actions:** single-use `state_id` tokens (120 s default TTL, up to 300 s), foreground/PID/class/bounds checks, hit-testing, pixel-drift checks beneath clicks, password redaction, and a replaceable UIA worker subprocess so a frozen app can't lock up the server.
 - **Instant kill switch:** double-tap `Escape` (within 450 ms) or press `Ctrl+Alt+F12` at any time to pause input and release keys/buttons pressed by the server.
-
-## 3D viewports
-
-Use `viewport_action` for a shared mouse when you know the active application keymap. It offers orbit, pan, zoom and a single left-click selection. The keymap is explicit, so a customized app can use a different convention. Check the active tool and avoid editing handles, overlays or property fields. The profile does not identify the app or guarantee a particular selection.
-
-| Profile and reference | Orbit drag | Pan drag | Zoom | Live coverage for this release |
-| --- | --- | --- | --- | --- |
-| [blender](https://docs.blender.org/manual/en/4.3/editors/3dview/navigate/navigation.html) | Middle | Shift + middle | Wheel | 4.5.9 LTS, navigation and cube selection |
-| [onshape](https://cad.onshape.com/help/Content/View/view_navigation_and_the_view_cube.htm) | Right | Middle | Wheel | Browser, view-only assembly navigation |
-| [unreal](https://dev.epicgames.com/documentation/unreal-engine/viewport-controls-in-unreal-engine) | Alt + left | Alt + middle | Alt + right drag | Input events only |
-| [solidworks](https://help.solidworks.com/2025/English/SolidWorks/Sldworks/r_Middle_Mouse_Button.htm) | Middle | Ctrl + middle | Wheel | Input events only, part or assembly profile |
-| [fusion360](https://help.autodesk.com/cloudhelp/ENU/Fusion-GetStarted/files/GUID-878489CD-3A23-4303-8450-C2F4F8E410B1.htm) | Shift + middle | Middle | Wheel | Input events only |
-| [siemens_nx](https://static.sdcpublications.com/pdfsample/978-1-63057-530-4-2-xi5uyjdthd.pdf#page=22) | Middle | Shift + middle | Wheel | Input events only |
-| [solid_edge](https://www.soliddna.com/SEHelp/ST6/EN/user_interface/mouse1a.htm) | Middle | Shift + middle | Wheel | Input events only |
-
-Observe with `get_window_state(hwnd=..., activate=true, pointer_mode="system", include_text=false, include_screenshot=true, goal="model")`. Measure a viewport rectangle clear of toolbars in the returned image. Use its current state and screenshot IDs. Substitute measured positions for the example below.
-
-```json
-{
-  "state_id": "<current state>",
-  "screenshot_id": "<current window image>",
-  "profile": "blender",
-  "action": "orbit",
-  "region": [80, 130, 660, 470],
-  "x": 370, "y": 310,
-  "x2": 425, "y2": 270,
-  "duration_ms": 300,
-  "timeout_ms": 2200
-}
-```
-
-Use x,y only for select. For wheel zoom add signed `ticks` from ±1 to ±12. Positive means wheel up. Inversion depends on app settings. For Unreal zoom, supply a drag endpoint instead. Drag paths may include up to 128 waypoints. The output crop uses `image_region` to locate it within the current image. Add the crop origin when using points measured in that crop. Set `include_image=false` for metadata alone.
-
-The tool sends one gesture. Optional restore_cursor waits for a visible stable change and checks the endpoint before moving back. It waits for visible change and settling inside the chosen region. A successful pixel check cannot tell which face was selected or verify precise geometry. Inspect selection state, object properties or dimension readback before editing. If the app ignores the gesture, shows a modal, moves its cursor unexpectedly or keeps animating, stop and inspect. Never replay automatically.
 
 ## Freeform mouse across apps
 
@@ -103,11 +69,70 @@ For freehand work, use `draw` with a list of strokes, or control every press and
 }
 ```
 
+### Inspect and steer a held drag
+
+1. Call `desktop_mouse()` to see the desktop. Pass its `screenshot.id` as `screenshot_id` with a measured `down` step and `keep_down_ms=15000`.
+2. Use `move` with a timed path. Add `around_cursor=320` to request a 320-pixel crop on the cursor's monitor. Read `cursor_shape`, `cursor_image`, `held_buttons` and `hold_remaining_ms`. A move preserves the original deadline. Standard cursor shapes are hints. A custom pointer may have an app-specific meaning.
+3. Use the new crop ID with `up` and a path or endpoint in that image. Add `duration_ms` to control speed and `modifiers=["shift"]` if the app requires Shift through release. A plain `up` releases in place. A `release` step lifts all buttons and modifiers owned by the server.
+
+### Drawing and feedback
+
+The following example traces a smooth arch in image coordinates. Each cubic segment takes two control points and an endpoint after the starting point. The cursor traces the curve. It need not touch the controls. Use a fresh image and replace the points with positions on a clear canvas.
+
+```json
+{
+  "screenshot_id": "<current desktop image ID>",
+  "steps": [
+    {"action":"draw", "curve":"cubic", "duration_ms":350,
+     "strokes":[[[50,240],[50,40],[250,40],[250,240]]]}
+  ],
+  "around_cursor": 320
+}
+```
+
+For a canvas with a verified Space hand tool, use a drag with `modifiers=["space"]` and a foreground `target_hwnd`. Keep the path in that window. Space can activate a focused button in another context.
+
+For delayed rendering, use a physical `region=[left,top,width,height]` at least 24×24 with `wait_for="change_and_stable"`. Other choices are `"change"` and `"stable"`. The check replaces the fixed screenshot delay. Set `timeout_ms` between 200 and 5000 (default 1200). Use `include_screenshot=false` for just the status and `effect` measurements. On a timeout inspect the result. Never repeat input automatically. A visible change alone cannot confirm the selected object or design.
+
 - **Coordinates.** A desktop image ID selects image pixels. Use `coord_space="normalized"` for 0–1 within that image. Without an ID the default is physical screen pixels, including negative coordinates. Relative points are physical offsets from the cursor at the beginning of each step. A step may override the coordinate space. With a supplied image, use targets inside its bounds.
-- **Gestures.** Use left, middle, right, x1 or x2 with down/up, click (click_count 1–3), hold, drag or draw. Move and hover accept a path then an optional endpoint. Use `strokes=[[[x,y],[x,y],...],...]` for draw. Add ctrl, shift or alt via modifiers or paired key_down/key_up. Scroll takes dx/dy notches (positive right/up) or scroll_x/scroll_y wheel units (positive right/down, 120 per notch).
+- **Gestures.** Use left, middle, right, x1 or x2 with down/up, click (click_count 1–3), hold, drag or draw. Move, hover and up accept a path then an optional endpoint. For move, hover, up, drag and draw, use curve="cubic" for connected smooth segments. Use `strokes=[[[x,y],[x,y],...],...]` for draw. Add ctrl, shift or alt via modifiers or paired key_down/key_up. Scroll takes dx/dy notches (positive right/up) or scroll_x/scroll_y wheel units (positive right/down, 120 per notch).
 - **Output.** Actions return compact status by default. Request a final image at a decision point or specify a physical `region=[left,top,width,height]` for a crop. The default delay before that image is 70 ms. For a popup, right_click with a final image, inspect the result, then select from the new screenshot. A read with `include_screenshot=false` returns status only.
 - **Holds.** Prefer down and up in one call. For inspection while pressed, set `keep_down_ms` between 100 and 30000. Check `held_buttons` and `hold_remaining_ms`, finish with up or release, and leave `restore_cursor` off during the hold. Expiry releases held inputs and pauses control. Use cursor restoration only after a balanced gesture.
-- **Limits.** Up to 128 steps, 8192 path vertices, 128000 physical pixels of path travel and 30 seconds of requested timing. A single duration can be up to 6000 ms. Desktop screenshot IDs expire after 120 seconds and are consumed on dispatch. Use short sequences and inspect partial results before continuing.
+- **Limits.** Up to 128 steps, 8192 path vertices after curve expansion, 128000 physical pixels of path travel and 30 seconds of requested timing. A single duration can be up to 6000 ms. Desktop screenshot IDs expire after 120 seconds and are consumed on dispatch. Use short sequences and inspect partial results before continuing.
+
+## Optional 3D navigation presets
+
+Use `viewport_action` for a shared mouse when you know the active application keymap. It offers orbit, pan, zoom and a single left-click selection. The keymap is explicit, so a customized app can use a different convention. Check the active tool and avoid editing handles, overlays or property fields. The profile does not identify the app or guarantee a particular selection.
+
+| Profile and reference | Orbit drag | Pan drag | Zoom | Coverage recorded in 0.10.0 |
+| --- | --- | --- | --- | --- |
+| [blender](https://docs.blender.org/manual/en/4.3/editors/3dview/navigate/navigation.html) | Middle | Shift + middle | Wheel | 4.5.9 LTS, navigation and cube selection |
+| [onshape](https://cad.onshape.com/help/Content/View/view_navigation_and_the_view_cube.htm) | Right | Middle | Wheel | Browser, view-only assembly navigation |
+| [unreal](https://dev.epicgames.com/documentation/unreal-engine/viewport-controls-in-unreal-engine) | Alt + left | Alt + middle | Alt + right drag | Input events only |
+| [solidworks](https://help.solidworks.com/2025/English/SolidWorks/Sldworks/r_Middle_Mouse_Button.htm) | Middle | Ctrl + middle | Wheel | Input events only, part or assembly profile |
+| [fusion360](https://help.autodesk.com/cloudhelp/ENU/Fusion-GetStarted/files/GUID-878489CD-3A23-4303-8450-C2F4F8E410B1.htm) | Shift + middle | Middle | Wheel | Input events only |
+| [siemens_nx](https://static.sdcpublications.com/pdfsample/978-1-63057-530-4-2-xi5uyjdthd.pdf#page=22) | Middle | Shift + middle | Wheel | Input events only |
+| [solid_edge](https://www.soliddna.com/SEHelp/ST6/EN/user_interface/mouse1a.htm) | Middle | Shift + middle | Wheel | Input events only |
+
+Observe with `get_window_state(hwnd=..., activate=true, pointer_mode="system", include_text=false, include_screenshot=true, goal="model")`. Measure a viewport rectangle clear of toolbars in the returned image. Use its current state and screenshot IDs. Substitute measured positions for the example below.
+
+```json
+{
+  "state_id": "<current state>",
+  "screenshot_id": "<current window image>",
+  "profile": "blender",
+  "action": "orbit",
+  "region": [80, 130, 660, 470],
+  "x": 370, "y": 310,
+  "x2": 425, "y2": 270,
+  "duration_ms": 300,
+  "timeout_ms": 2200
+}
+```
+
+Use x,y only for select. For wheel zoom add signed `ticks` from ±1 to ±12. Positive means wheel up. Inversion depends on app settings. For Unreal zoom, supply a drag endpoint instead. Drag paths may include up to 128 waypoints. The output crop uses `image_region` to locate it within the current image. Add the crop origin when using points measured in that crop. Set `include_image=false` for metadata alone.
+
+The tool sends one gesture. Optional restore_cursor waits for a visible stable change and checks the endpoint before moving back. It waits for visible change and settling inside the chosen region. A successful pixel check cannot tell which face was selected or verify precise geometry. Inspect selection state, object properties or dimension readback before editing. If the app ignores the gesture, shows a modal, moves its cursor unexpectedly or keeps animating, stop and inspect. Never replay automatically.
 
 ## Sharing the cursor
 
@@ -228,6 +253,7 @@ From `server/` on an unlocked Windows desktop (after running `.\install.ps1`), r
 .\.venv\Scripts\python.exe -B .\tests\verify_stdio.py
 .\.venv\Scripts\python.exe -B .\tests\verify_calculator.py --mouse
 .\.venv\Scripts\python.exe -B .\tests\verify_mouse.py
+.\.venv\Scripts\python.exe -B .\tests\verify_steering.py
 .\.venv\Scripts\python.exe -B .\tests\verify_freeform.py
 .\.venv\Scripts\python.exe -B .\tests\verify_drop.py
 .\.venv\Scripts\python.exe -B .\tests\verify_interrupt.py

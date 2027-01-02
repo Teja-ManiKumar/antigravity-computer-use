@@ -570,13 +570,13 @@ def _send_inputs(items: list[INPUT], *, destination=None) -> int:
         watch = _cursor_watch
         if watch is not None and not _input_paused.is_set():
             watch.poll()
-        sent = _inject(items)
+        sent = _inject(items, guard_position=True)
         if watch is not None and destination is not None:
             watch.expected = destination
         return sent
 
 
-def _inject(items: list[INPUT]) -> int:
+def _inject(items: list[INPUT], *, guard_position=False) -> int:
     if _input_paused.is_set():
         for item in items:
             if item.type == INPUT_KEYBOARD and not (item.ki.dwFlags & KEYEVENTF_KEYUP):
@@ -585,6 +585,11 @@ def _inject(items: list[INPUT]) -> int:
                 MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP | MOUSEEVENTF_XUP)):
                 _check_latch()
     arr = (INPUT * len(items))(*items)
+    # A human can move during the button-state calls or array construction.
+    # Recheck as late as possible under the writer lock. Never block a release.
+    if guard_position and _cursor_watch is not None:
+        _cursor_watch.check_position()
+        _check_latch()
     sent = user32.SendInput(len(items), arr, ctypes.sizeof(INPUT))
     if sent != len(items):
         err = ctypes.get_last_error()
@@ -738,14 +743,25 @@ class SharedCursor:
                 self.hold_deadline = None
                 _cursor_watch = None
 
+    def check_position(self):
+        # Caller holds _input_lock. Only the current point is sampled.
+        try:
+            x, y = get_cursor_pos()
+        except OSError:
+            self.abort("cursor_unavailable")
+            return
+        dx, dy = x - self.expected[0], y - self.expected[1]
+        if dx*dx + dy*dy > 3**2:
+            self.abort("human_intervention")
+
     def poll(self):
         with _input_lock:
             if _cursor_watch is not self or _input_paused.is_set():
                 return
+            self.check_position()
+            if _input_paused.is_set():
+                return
             try:
-                x, y = get_cursor_pos()
-                dx, dy = x - self.expected[0], y - self.expected[1]
-                moved = dx*dx + dy*dy > 3**2
                 buttons_changed = any(
                     bool(user32.GetAsyncKeyState(vk) & 0x8000) != (button in _held_buttons)
                     for button, vk in _BUTTON_VKS.items()
@@ -753,7 +769,7 @@ class SharedCursor:
             except OSError:
                 self.abort("cursor_unavailable")
                 return
-            if moved or buttons_changed:
+            if buttons_changed:
                 self.abort("human_intervention")
             elif self.hold_deadline is not None and time.perf_counter() >= self.hold_deadline:
                 self.abort("button_hold_timeout")
@@ -807,7 +823,7 @@ def mouse_button_event(button: str, state: str, abort_check: Any = None) -> None
                 raise ValueError("Mouse button already held. Release it before acting.")
         elif btn not in _held_buttons:
             return
-        _inject([_mouse_input(0, 0, flag, data)])
+        _inject([_mouse_input(0, 0, flag, data)], guard_position=state == "down")
         (_held_buttons.add if state == "down" else _held_buttons.discard)(btn)
         if not _held_buttons and _cursor_watch:
             _cursor_watch.hold_deadline = None

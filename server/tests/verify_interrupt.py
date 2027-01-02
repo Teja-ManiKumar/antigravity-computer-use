@@ -61,12 +61,48 @@ def verify_priority():
             safety.resume()
 
 
+def verify_last_sample():
+    """External motion during the button poll must not be overwritten by the next move."""
+    from safety import SafetyManager, HumanIntervention
+    current = [(150, 150)]
+    armed = False
+
+    def status(vk):
+        if armed and vk == win_core._BUTTON_VKS["x2"]:
+            current[0] = (310, 182)
+        return 0
+
+    def delivered(*args):
+        current[0] = (152, 151)
+        return 1
+
+    safety = SafetyManager(start_watcher=False)
+    try:
+        with patch.object(win_core, "get_cursor_pos", side_effect=lambda: current[0]), \
+             patch.object(win_core.user32, "GetAsyncKeyState", side_effect=status), \
+             patch.object(win_core.user32, "SendInput", side_effect=delivered) as send:
+            try:
+                with safety.shared_input():
+                    armed = True
+                    win_core.move_mouse(152, 151)
+            except HumanIntervention:
+                pass
+            send.assert_not_called()
+            assert safety.status()["reason"] == "human_intervention"
+            assert current[0] == (310, 182)
+            print("PASS movement during button polling stopped the pending Windows input")
+    finally:
+        safety.close()
+        safety.resume()
+
+
 def main():
     with TemporaryDirectory(prefix="cu-stop-") as temp:
         os.environ["LOCALAPPDATA"] = temp
         from safety import SafetyManager, EmergencyStopError
 
         verify_priority()
+        verify_last_sample()
         safety = SafetyManager(start_watcher=False)
         try:
             with MousePad() as pad:

@@ -340,7 +340,9 @@ async def takeover(call, pad):
         dest = gui.ClientToScreen(pad.hwnd, (105, 240))
         win32api.SetCursorPos(dest)
         r = await job
-        assert r["reason"] == "human_intervention" and r["paused"] and not pressed(1), r
+        assert r.get("reason") == "human_intervention" and r["paused"] and not pressed(1), (
+            r, sequence(pad.events), len(pad.events), win32api.GetCursorPos(), dest
+        )
         assert win32api.GetCursorPos() == dest
         assert sequence(pad.events) == ["left+", "left-"]
         await call("desktop_mouse", steps=[dict(action="click", **a)], error="paused")

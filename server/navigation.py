@@ -6,14 +6,13 @@ import math
 import time
 from typing import Literal
 
-from PIL import ImageChops
 import win32gui as gui
 
 import dialogs
 import win_core as win
 from pointer import Gesture, _wait
 from safety import EmergencyStopError, HumanIntervention
-from screen_engine import ScreenEngine
+from screen_engine import ScreenEngine, difference
 from window_capture import capture_window
 from window_flow import check_target, same_view, InterruptedTarget
 from window_session import _preview
@@ -106,18 +105,6 @@ def pointer_exclusions(obs, region, points):
         x, y = int((px - tf["origin_x"]) * sx) - left, int((py - tf["origin_y"]) * sy) - top
         boxes.append((x - r, y - r, x + r + 1, y + r + 1))
     return boxes
-
-
-def difference(a, b, ignore=()):
-    # Require motion distributed across the panel. A caret or a single status pixel is insufficient.
-    mask = ImageChops.difference(a, b).point(lambda v: 255 if v > 12 else 0)
-    for box in ignore:
-        mask.paste(0, box)
-    count = mask.histogram()[255]
-    fraction = count / (mask.width * mask.height)
-    bounds = mask.getbbox()
-    spread = bool(bounds and max(bounds[2] - bounds[0], bounds[3] - bounds[1]) >= 24)
-    return spread and count >= 48 and fraction >= 0.001, round(fraction, 6)
 
 
 def check_after(obs, current, allow_dirty):
